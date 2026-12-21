@@ -6,9 +6,31 @@ With this model, you can perform efficient AI inferencing, such as real-time ima
 
 ## Requirements
 
-This module assumes you are using the [AI Kit](https://www.raspberrypi.com/documentation/accessories/ai-kit.html#ai-kit) or [AI HAT+](https://www.raspberrypi.com/documentation/accessories/ai-hat-plus.html#ai-hat-plus) attached to the Raspberry Pi 5:
+This module needs a Raspberry Pi 5 with one of these Hailo accelerators, running 64-bit Raspberry Pi OS Bookworm or Trixie:
 
-It also assumes you are using at least version Bookworm of the Raspberry Pi OS.
+| Board | Chip | Supported |
+| ----- | ---- | --------- |
+| AI Kit | Hailo-8L | Yes |
+| AI HAT+ (13 TOPS) | Hailo-8L | Yes |
+| AI HAT+ (26 TOPS) | Hailo-8 | Yes |
+| AI HAT+ 2 | Hailo-10H | Coming in 0.2.1 |
+
+The same apt packages are used on Bookworm and Trixie. Install them and reboot:
+
+```console
+sudo apt update
+sudo apt install dkms
+sudo apt install hailo-all hailo-models python3-picamera2
+sudo reboot
+```
+
+After the reboot, check that the module can see the chip:
+
+```console
+hailortcli fw-control identify
+```
+
+The module's setup step does not install apt packages. If a prerequisite is missing, setup stops and tells you which one.
 
 ## Configure your pi-hailo-ml Vision service
 
@@ -21,26 +43,29 @@ The following attributes are available for `hipsterbrown:vision:hailo-rt` vision
 
 | Name    | Type   | Required?    | Default | Description |
 | ------- | ------ | ------------ | ------- | ----------- |
-| `model` | string * | Optional     | 'yolov8s_h8l' | Which pre-compiled ML model to use |
+| `model` | string * | Optional     | chosen by chip (see below) | Which pre-compiled ML model to use |
 | `labels_path` | string | Optional | 'assets/coco.txt' | Path to plain text file with the list of associated image labels for the model |
-| `default_minimum_confidence` | number | Optional | 0.55 | Number between 0 and 1 as a minimum percentage of confidence for the returned outputs from the model |
+| `default_minimum_confidence` | number | Optional | 0.50 | Number between 0 and 1 as a minimum percentage of confidence for the returned outputs from the model |
 
-_* This value must be one of the included pre-compiled models, see more below._
+_* This value must be one of the pre-compiled models for your chip, see below._
 
 **Model Selection:**
 
-While this module tries to select the best general model, feel free to experiment with the various included models to see if another works better for your use case.
+If you leave `model` out, the module detects the chip and picks a default:
 
-You can learn more about the available models in the [Hailo Model Zoo](https://github.com/hailo-ai/hailo_model_zoo).
+| Chip | Default model |
+| ---- | ------------- |
+| Hailo-8L | `yolov8s_h8l` |
+| Hailo-8 | `yolov8s_h8` |
+| Hailo-10H | `yolov8m_h10` (0.2.1) |
 
-The following models can be used:
+You can set `model` to any other model built for your chip. Models come from the `hailo-models` package. Learn more in the [Hailo Model Zoo](https://github.com/hailo-ai/hailo_model_zoo).
 
-- yolov6n_h8
-- yolov6n_h8l
-- yolov8s_h8
-- yolov8s_h8l
-- yolox_s_leaky_h8l_rpi
+- Hailo-8 (`h8`): `yolov6n_h8`, `yolov8s_h8`
+- Hailo-8L (`h8l`): `yolov6n_h8l`, `yolov8s_h8l`, `yolox_s_leaky_h8l_rpi`
+- Hailo-10H (`h10`): `yolov8m_h10`, `yolov11m_h10` (0.2.1)
 
+Hailo-8L models also run on a Hailo-8. Hailo-8 models do not run on a Hailo-8L.
 
 ### Example configuration
 
@@ -59,6 +84,26 @@ _Guide coming soon._
 Add support for custom model paths to use any supported models from the [Hailo Model Zoo](https://github.com/hailo-ai/hailo_model_zoo).
 
 ## Troubleshooting
+
+**Setup stops with `missing: ...`**
+
+Setup checks for `hailo_platform`, `picamera2.devices.Hailo` and `/usr/share/hailo-models`. Each missing item is printed on its own `missing:` line. Install the packages, then restart the module:
+
+```console
+sudo apt install hailo-all hailo-models python3-picamera2
+```
+
+**`Unable to locate package hailo-all`**
+
+Run `sudo apt update` and try again. This is common on a fresh Trixie install.
+
+**`model <name> is built for <family>, but this device is <chip>`**
+
+The configured `model` does not match the chip in your board. Remove `model` to use the default for your chip, or pick one from the list above.
+
+**`unrecognized Hailo output`**
+
+The model returned something other than detections. Use one of the listed detection models.
 
 **Mis-matching Hailo firmware and drivers**
 
