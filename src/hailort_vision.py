@@ -1,6 +1,5 @@
 import asyncio
 import os
-import subprocess
 from typing import ClassVar, List, Literal, Mapping, Optional, Self, Sequence, Tuple, cast
 
 from viam.components.camera import Camera
@@ -18,6 +17,8 @@ from viam.utils import ValueTypes, struct_to_dict
 
 from picamera2.devices import Hailo
 
+import hailo_runtime as rt
+
 
 from pydantic import BaseModel, Field
 
@@ -26,59 +27,8 @@ from PIL import Image
 
 LOGGER = getLogger(__name__)
 
-def hailo_architecture() -> Optional[str]:
-    try:
-        out = subprocess.run(
-            ["hailortcli", "fw-control", "identify"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        ).stdout
-        for line in out.splitlines():
-            if line.startswith("Device Architecture:"):
-                return line.split(":", 1)[1].strip()
-    except Exception:
-        pass
-    return None
-
-
-INFERENCE_TIMEOUT_S = 10
-MODELS_DIR = "/usr/share/hailo-models"
-HAILO10H_SUPPORTED = False
-MODEL_FAMILIES = {
-    "yolov6n_h8": "h8",
-    "yolov8s_h8": "h8",
-    "yolov6n_h8l": "h8l",
-    "yolov8s_h8l": "h8l",
-    "yolox_s_leaky_h8l_rpi": "h8l",
-    "yolov8m_h10": "h10",
-    "yolov11m_h10": "h10",
-}
-FAMILY_ARCHS = {"h8": {"HAILO8"}, "h8l": {"HAILO8L", "HAILO8"}, "h10": {"HAILO10H"}}
-DEFAULT_MODELS = {
-    "HAILO8L": "yolov8s_h8l",
-    "HAILO8": "yolov8s_h8",
-    "HAILO10H": "yolov8m_h10",
-}
-
-
-def resolve_model(model: Optional[str], arch: Optional[str]) -> str:
-    if arch == "HAILO10H" or (
-        model and MODEL_FAMILIES[model] == "h10"
-    ):
-        if not HAILO10H_SUPPORTED:
-            raise ValueError("Hailo-10H support is coming in 0.2.1")
-    model = model or DEFAULT_MODELS.get(arch, "yolov8s_h8l")
-    family = MODEL_FAMILIES[model]
-    if arch is not None and arch not in FAMILY_ARCHS[family]:
-        raise ValueError(
-            f"model {model} is built for {family}, but this device is {arch}"
-        )
-    return model
-
-
 class VisionConfig(BaseModel):
-    model: Optional[Literal[tuple(MODEL_FAMILIES)]] = None
+    model: Optional[Literal[tuple(rt.MODEL_FAMILIES)]] = None
     camera_name: Optional[str] = None
     labels_path: str = Field(default="assets/coco.txt")
     default_minimum_confidence: float = Field(le=1.0, ge=0.0, default=0.50)
@@ -117,7 +67,7 @@ class HailoRT(Vision, EasyResource):
         with open(self.config.labels_path, "r") as f:
             self.labels = f.read().splitlines()
 
-        arch = (hailo_architecture() or "").upper() or None
+        arch = (rt.hailo_architecture() or "").upper() or None
         if arch is None:
             LOGGER.warning(
                 "could not detect Hailo architecture; skipping the model/chip check"
@@ -125,8 +75,8 @@ class HailoRT(Vision, EasyResource):
             )
         else:
             LOGGER.info(f"detected Hailo architecture {arch}")
-        model = resolve_model(self.config.model, arch)
-        self.model_path = f"{MODELS_DIR}/{model}.hef"
+        model = rt.resolve_model(self.config.model, arch)
+        self.model_path = f"{rt.MODELS_DIR}/{model}.hef"
         if not os.path.exists(self.model_path):
             raise FileNotFoundError(
                 f"{self.model_path} not found; install the hailo-models package"
@@ -266,11 +216,11 @@ class HailoRT(Vision, EasyResource):
             # ponytail: a timed-out run keeps its worker thread; the next call can overlap it. Fine unless the driver hangs repeatedly. close() may then free the device under the still-running thread, and hailo.close() blocks the loop if the driver is hung.
             try:
                 return await asyncio.wait_for(
-                    asyncio.to_thread(self._detect, image), INFERENCE_TIMEOUT_S
+                    asyncio.to_thread(self._detect, image), rt.INFERENCE_TIMEOUT_S
                 )
             except TimeoutError:
                 raise TimeoutError(
-                    f"Hailo inference timed out after {INFERENCE_TIMEOUT_S:g} s"
+                    f"Hailo inference timed out after {rt.INFERENCE_TIMEOUT_S:g} s"
                 ) from None
 
     def _detect(self, image: ViamImage) -> List[Detection]:
@@ -341,7 +291,7 @@ class HailoRT(Vision, EasyResource):
     async def close(self):
         acquired = False
         try:
-            await asyncio.wait_for(self._infer_lock.acquire(), INFERENCE_TIMEOUT_S)
+            await asyncio.wait_for(self._infer_lock.acquire(), rt.INFERENCE_TIMEOUT_S)
             acquired = True
         except TimeoutError:
             LOGGER.warning("inference still running at close; closing Hailo anyway")

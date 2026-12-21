@@ -15,7 +15,6 @@ _devices.hailo_architecture = MagicMock(return_value="HAILO8L")
 _picamera2.devices = _devices
 sys.modules["picamera2"] = _picamera2
 sys.modules["picamera2.devices"] = _devices
-sys.modules["hailo_platform"] = MagicMock()
 
 from PIL import Image  # noqa: E402
 from viam.components.camera import Camera  # noqa: E402
@@ -24,19 +23,20 @@ from viam.proto.app.robot import ComponentConfig  # noqa: E402
 from viam.proto.common import ResponseMetadata  # noqa: E402
 from viam.utils import dict_to_struct  # noqa: E402
 
+import hailo_runtime as rt  # noqa: E402
 import hailort_vision as hv  # noqa: E402
-from hailort_vision import HailoRT, VisionConfig, resolve_model  # noqa: E402
+from hailort_vision import HailoRT, VisionConfig  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 
-real_hailo_architecture = hv.hailo_architecture
+real_hailo_architecture = rt.hailo_architecture
 
 
 @pytest.fixture(autouse=True)
 def hailo_env(monkeypatch, tmp_path):
-    monkeypatch.setattr(hv, "hailo_architecture", MagicMock(return_value="HAILO8L"))
-    for name in hv.MODEL_FAMILIES:
+    monkeypatch.setattr(rt, "hailo_architecture", MagicMock(return_value="HAILO8L"))
+    for name in rt.MODEL_FAMILIES:
         (tmp_path / f"{name}.hef").touch()
-    monkeypatch.setattr(hv, "MODELS_DIR", str(tmp_path))
+    monkeypatch.setattr(rt, "MODELS_DIR", str(tmp_path))
 
 
 def make_config(attrs: dict) -> ComponentConfig:
@@ -165,44 +165,10 @@ def test_preprocess_converts_mode(mode, color):
     assert frame.shape == (640, 640, 3)
 
 
-@pytest.mark.parametrize("model,arch,ok", [
-    ("yolov8s_h8l", "HAILO8L", True), ("yolov8s_h8l", "HAILO8", True), ("yolov8s_h8l", "HAILO10H", False),
-    ("yolov8s_h8", "HAILO8", True), ("yolov8s_h8", "HAILO8L", False), ("yolov8s_h8", "HAILO10H", False),
-    ("yolov8m_h10", "HAILO8", False), ("yolov8m_h10", "HAILO8L", False), ("yolov8m_h10", "HAILO10H", True),
-])
-def test_resolve_model_compat(model, arch, ok, monkeypatch):
-    monkeypatch.setattr(hv, "HAILO10H_SUPPORTED", True)
-    if ok:
-        assert resolve_model(model, arch) == model
-    else:
-        family = hv.MODEL_FAMILIES[model]
-        with pytest.raises(ValueError, match=f"model {model} is built for {family}, but this device is {arch}"):
-            resolve_model(model, arch)
-
-
-def test_resolve_model_defaults():
-    assert resolve_model(None, "HAILO8L") == "yolov8s_h8l"
-    assert resolve_model(None, "HAILO8") == "yolov8s_h8"
-
-
-def test_resolve_model_unknown_arch():
-    assert resolve_model(None, None) == "yolov8s_h8l"
-    assert resolve_model("yolov8s_h8", None) == "yolov8s_h8"
-
-
 @pytest.mark.parametrize("raw,default", [("HAILO8", "yolov8s_h8"), ("HAILO8L", "yolov8s_h8l"), ("hailo8l", "yolov8s_h8l")])
 def test_arch_family_mapping(raw, default, monkeypatch):
-    monkeypatch.setattr(hv, "hailo_architecture", MagicMock(return_value=raw))
+    monkeypatch.setattr(rt, "hailo_architecture", MagicMock(return_value=raw))
     assert make_service({}).model_path.endswith(f"{default}.hef")
-
-
-def test_hailo10h_disabled(monkeypatch):
-    with pytest.raises(ValueError, match="Hailo-10H support is coming in 0.2.1"):
-        resolve_model(None, "HAILO10H")
-    with pytest.raises(ValueError, match="Hailo-10H support is coming in 0.2.1"):
-        resolve_model("yolov8m_h10", None)
-    monkeypatch.setattr(hv, "HAILO10H_SUPPORTED", True)
-    assert resolve_model(None, "HAILO10H") == "yolov8m_h10"
 
 
 def test_removed_models_rejected():
@@ -212,9 +178,9 @@ def test_removed_models_rejected():
 
 
 def test_architecture_probe_failure_falls_back(monkeypatch):
-    monkeypatch.setattr(hv.subprocess, "run", MagicMock(side_effect=FileNotFoundError))
+    monkeypatch.setattr(rt.subprocess, "run", MagicMock(side_effect=FileNotFoundError))
     assert real_hailo_architecture() is None
-    monkeypatch.setattr(hv, "hailo_architecture", real_hailo_architecture)
+    monkeypatch.setattr(rt, "hailo_architecture", real_hailo_architecture)
     assert make_service({}).model_path.endswith("yolov8s_h8l.hef")
 
 
@@ -222,7 +188,7 @@ def test_missing_model_file_names_package(monkeypatch, tmp_path):
     svc = make_service({})
     empty = tmp_path / "empty"
     empty.mkdir()
-    monkeypatch.setattr(hv, "MODELS_DIR", str(empty))
+    monkeypatch.setattr(rt, "MODELS_DIR", str(empty))
     with pytest.raises(FileNotFoundError, match="hailo-models") as e:
         svc.reconfigure(make_config({}), {})
     assert str(empty) in str(e.value)
@@ -310,7 +276,7 @@ def test_get_detections_end_to_end():
 
 
 def test_get_detections_times_out(monkeypatch):
-    monkeypatch.setattr(hv, "INFERENCE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(rt, "INFERENCE_TIMEOUT_S", 0.05)
     svc = preprocess_service()
     svc.hailo.run.side_effect = lambda frame: time.sleep(0.3)
     with pytest.raises(TimeoutError, match="timed out"):
@@ -327,7 +293,7 @@ def test_close_then_new_service_opens_fresh_hailo(monkeypatch):
 
 
 def test_close_gives_up_waiting_for_busy_lock(monkeypatch):
-    monkeypatch.setattr(hv, "INFERENCE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(rt, "INFERENCE_TIMEOUT_S", 0.05)
     made = _record_hailo(monkeypatch)
     svc = make_service({})
 
