@@ -1,6 +1,7 @@
 import asyncio
 import io
 import sys
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
@@ -27,10 +28,11 @@ import hailort_vision as hv  # noqa: E402
 from hailort_vision import HailoRT, VisionConfig, resolve_model  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 
+real_hailo_architecture = hv.hailo_architecture
+
 
 @pytest.fixture(autouse=True)
 def hailo_env(monkeypatch, tmp_path):
-    monkeypatch.setattr(hv, "_ARCH", None)
     monkeypatch.setattr(hv, "hailo_architecture", MagicMock(return_value="HAILO8L"))
     for name in hv.MODEL_FAMILIES:
         (tmp_path / f"{name}.hef").touch()
@@ -66,6 +68,17 @@ def test_validate_config_returns_two_lists():
     assert HailoRT.validate_config(make_config({})) == ([], [])
 
 
+def test_validate_config_requires_camera():
+    assert HailoRT.validate_config(make_config({"camera_name": "cam"})) == (["cam"], [])
+
+
+def test_unknown_config_keys_warn(monkeypatch):
+    log = MagicMock()
+    monkeypatch.setattr(hv, "LOGGER", log)
+    make_service({"modle": "x", "labels_path": "assets/coco.txt"})
+    assert "modle" in log.warning.call_args.args[0]
+
+
 def test_get_detections_3d_not_implemented():
     with pytest.raises(NotImplementedError):
         asyncio.run(make_service({}).get_detections_3d("cam"))
@@ -75,6 +88,28 @@ def test_get_camera_image_empty_raises():
     svc = make_service({})
     svc.DEPS = {Camera.get_resource_name("cam"): fake_camera(images=[])}
     with pytest.raises(ValueError, match="cam"):
+        asyncio.run(svc.get_camera_image("cam"))
+
+
+def test_get_camera_image_missing_dependency():
+    svc = make_service({})
+    with pytest.raises(ValueError, match="cam is not available.*camera_name.*depends_on"):
+        asyncio.run(svc.get_camera_image("cam"))
+
+
+def test_get_camera_image_picks_first_supported_mime():
+    depth = NamedImage("d", b"x", CameraMimeType.VIAM_RAW_DEPTH)
+    image = jpeg_image(64, 48)
+    svc = make_service({})
+    svc.DEPS = {Camera.get_resource_name("cam"): fake_camera(images=[depth, image])}
+    assert asyncio.run(svc.get_camera_image("cam")) is image
+
+
+def test_get_camera_image_no_supported_mime():
+    depth = NamedImage("d", b"x", CameraMimeType.VIAM_RAW_DEPTH)
+    svc = make_service({})
+    svc.DEPS = {Camera.get_resource_name("cam"): fake_camera(images=[depth])}
+    with pytest.raises(ValueError, match="cam.*image/vnd.viam.dep"):
         asyncio.run(svc.get_camera_image("cam"))
 
 
@@ -158,9 +193,7 @@ def test_resolve_model_unknown_arch():
 @pytest.mark.parametrize("raw,default", [("HAILO8", "yolov8s_h8"), ("HAILO8L", "yolov8s_h8l"), (" hailo8l\n", "yolov8s_h8l")])
 def test_arch_family_mapping(raw, default, monkeypatch):
     monkeypatch.setattr(hv, "hailo_architecture", MagicMock(return_value=raw))
-    arch = hv.get_architecture()
-    assert arch == raw.strip().upper()
-    assert resolve_model(None, arch) == default
+    assert make_service({}).model_path.endswith(f"{default}.hef")
 
 
 def test_hailo10h_disabled(monkeypatch):
@@ -178,22 +211,11 @@ def test_removed_models_rejected():
             VisionConfig(model=m)
 
 
-def test_get_architecture_caches_only_success(monkeypatch):
-    mock = MagicMock(side_effect=[None, "HAILO8"])
-    monkeypatch.setattr(hv, "hailo_architecture", mock)
-    assert hv.get_architecture() is None
-    assert hv.get_architecture() == "HAILO8"
-    assert hv.get_architecture() == "HAILO8"
-    assert mock.call_count == 2
-
-
 def test_architecture_probe_failure_falls_back(monkeypatch):
-    monkeypatch.setattr(
-        hv, "hailo_architecture", MagicMock(side_effect=FileNotFoundError)
-    )
-    assert hv.get_architecture() is None
-    svc = make_service({})
-    assert svc.model_path.endswith("yolov8s_h8l.hef")
+    monkeypatch.setattr(hv.subprocess, "run", MagicMock(side_effect=FileNotFoundError))
+    assert real_hailo_architecture() is None
+    monkeypatch.setattr(hv, "hailo_architecture", real_hailo_architecture)
+    assert make_service({}).model_path.endswith("yolov8s_h8l.hef")
 
 
 def test_missing_model_file_names_package(monkeypatch, tmp_path):
@@ -255,3 +277,64 @@ def test_parse_unknown_shape_raises():
     svc = make_service({})
     with pytest.raises(ValueError, match=r"\(1, 8400, 85\)"):
         svc._extract_detections(np.zeros((1, 8400, 85), np.float32), 320, 480, 640, 640)
+
+
+def test_parse_box_in_letterbox_padding_dropped():
+    svc = make_service({})
+    out = [np.array([[0.0, 0.0, 0.5, 0.1, 0.9]], dtype=np.float32)]
+    assert svc._extract_detections(out, 320, 480, 640, 640) == []
+
+
+def test_parse_clamps_all_edges():
+    svc = make_service({})
+    out = [np.array([[-0.1, -0.1, 1.2, 1.2, 0.9]], dtype=np.float32)]
+    d = svc._extract_detections(out, 320, 480, 640, 640)[0]
+    assert (d.x_min, d.y_min, d.x_max, d.y_max) == (0, 0, 320, 480)
+
+
+def test_label_falls_back_to_class_id(tmp_path):
+    labels = tmp_path / "labels.txt"
+    labels.write_text("person")
+    svc = make_service({"labels_path": str(labels)})
+    box = np.array([[0.0, 0.5, 0.5, 1.0, 0.9]], dtype=np.float32)
+    dets = svc._extract_detections([box, box], 320, 480, 640, 640)
+    assert [d.class_name for d in dets] == ["person", "1"]
+
+
+def test_get_detections_end_to_end():
+    svc = preprocess_service()
+    box = np.array([[0.0, 0.5, 0.5, 1.0, 0.9]], dtype=np.float32)
+    svc.hailo.run.return_value = [[box, np.zeros((0, 5), np.float32)]]
+    dets = asyncio.run(svc.get_detections(png(320, 480)))
+    assert [(d.class_name, d.x_min, d.x_max) for d in dets] == [("person", 159, 320)]
+
+
+def test_get_detections_times_out(monkeypatch):
+    monkeypatch.setattr(hv, "INFERENCE_TIMEOUT_S", 0.05)
+    svc = preprocess_service()
+    svc.hailo.run.side_effect = lambda frame: time.sleep(0.3)
+    with pytest.raises(TimeoutError, match="timed out"):
+        asyncio.run(svc.get_detections(png(64, 48)))
+
+
+def test_close_then_new_service_opens_fresh_hailo(monkeypatch):
+    made = _record_hailo(monkeypatch)
+    asyncio.run(make_service({}).close())
+    make_service({})
+    assert len(made) == 2
+    made[0].close.assert_called_once()
+    made[1].close.assert_not_called()
+
+
+def test_close_gives_up_waiting_for_busy_lock(monkeypatch):
+    monkeypatch.setattr(hv, "INFERENCE_TIMEOUT_S", 0.05)
+    made = _record_hailo(monkeypatch)
+    svc = make_service({})
+
+    async def go():
+        await svc._infer_lock.acquire()
+        await svc.close()
+
+    asyncio.run(go())
+    made[0].close.assert_called_once()
+    assert svc.hailo is None

@@ -1,10 +1,11 @@
+import asyncio
 import os
 import subprocess
 from typing import ClassVar, List, Literal, Mapping, Optional, Self, Sequence, Tuple, cast
 
 from viam.components.camera import Camera
 from viam.logging import getLogger
-from viam.media.video import ViamImage
+from viam.media.video import CameraMimeType, ViamImage
 from viam.media.utils.pil import viam_to_pil_image
 from viam.proto.app.robot import ComponentConfig
 from viam.proto.common import PointCloudObject, ResourceName
@@ -17,25 +18,6 @@ from viam.utils import ValueTypes, struct_to_dict
 
 from picamera2.devices import Hailo
 
-try:
-    from picamera2.devices import hailo_architecture
-except ImportError:
-
-    def hailo_architecture() -> Optional[str]:
-        try:
-            out = subprocess.run(
-                ["hailortcli", "fw-control", "identify"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            ).stdout
-            for line in out.splitlines():
-                if line.startswith("Device Architecture:"):
-                    return line.split(":", 1)[1].strip()
-        except Exception:
-            pass
-        return None
-
 
 from pydantic import BaseModel, Field
 
@@ -44,7 +26,23 @@ from PIL import Image
 
 LOGGER = getLogger(__name__)
 
+def hailo_architecture() -> Optional[str]:
+    try:
+        out = subprocess.run(
+            ["hailortcli", "fw-control", "identify"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout
+        for line in out.splitlines():
+            if line.startswith("Device Architecture:"):
+                return line.split(":", 1)[1].strip()
+    except Exception:
+        pass
+    return None
 
+
+INFERENCE_TIMEOUT_S = 10
 MODELS_DIR = "/usr/share/hailo-models"
 HAILO10H_SUPPORTED = False
 MODEL_FAMILIES = {
@@ -62,20 +60,6 @@ DEFAULT_MODELS = {
     "HAILO8": "yolov8s_h8",
     "HAILO10H": "yolov8m_h10",
 }
-_ARCH: Optional[str] = None
-
-
-def get_architecture() -> Optional[str]:
-    global _ARCH
-    if _ARCH is None:
-        try:
-            raw = hailo_architecture()
-        except Exception as e:
-            LOGGER.warning(f"hailo_architecture() failed: {e}")
-            raw = None
-        if raw:
-            _ARCH = raw.strip().upper()
-    return _ARCH
 
 
 def resolve_model(model: Optional[str], arch: Optional[str]) -> str:
@@ -94,17 +78,8 @@ def resolve_model(model: Optional[str], arch: Optional[str]) -> str:
 
 
 class VisionConfig(BaseModel):
-    model: Optional[
-        Literal[
-            "yolov6n_h8",
-            "yolov8s_h8",
-            "yolov6n_h8l",
-            "yolov8s_h8l",
-            "yolox_s_leaky_h8l_rpi",
-            "yolov8m_h10",
-            "yolov11m_h10",
-        ]
-    ] = None
+    model: Optional[Literal[tuple(MODEL_FAMILIES)]] = None
+    camera_name: Optional[str] = None
     labels_path: str = Field(default="assets/coco.txt")
     default_minimum_confidence: float = Field(le=1.0, ge=0.0, default=0.50)
 
@@ -116,16 +91,6 @@ class HailoRT(Vision, EasyResource):
     def new(
         cls, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ) -> Self:
-        """This method creates a new instance of this Vision service.
-        The default implementation sets the name from the `config` parameter and then calls `reconfigure`.
-
-        Args:
-            config (ComponentConfig): The configuration for this resource
-            dependencies (Mapping[ResourceName, ResourceBase]): The dependencies (both implicit and explicit)
-
-        Returns:
-            Self: The resource
-        """
         self = super().new(config, dependencies)
         self.reconfigure(config, dependencies)
         return self
@@ -134,35 +99,25 @@ class HailoRT(Vision, EasyResource):
     def validate_config(
         cls, config: ComponentConfig
     ) -> Tuple[Sequence[str], Sequence[str]]:
-        """This method allows you to validate the configuration object received from the machine,
-        as well as to return any implicit dependencies based on that `config`.
-
-        Args:
-            config (ComponentConfig): The configuration for this resource
-
-        Returns:
-            Tuple[Sequence[str], Sequence[str]]: Required and optional implicit dependencies
-        """
-        VisionConfig(**struct_to_dict(config.attributes))
-        return [], []
+        camera_name = VisionConfig(**struct_to_dict(config.attributes)).camera_name
+        return ([camera_name] if camera_name else []), []
 
     def reconfigure(
         self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ):
-        """This method allows you to dynamically update your service when it receives a new `config` object.
-
-        Args:
-            config (ComponentConfig): The new configuration
-            dependencies (Mapping[ResourceName, ResourceBase]): Any dependencies (both implicit and explicit)
-        """
+        self._infer_lock = asyncio.Lock()
         self._close_hailo()
         self.DEPS = dependencies
-        self.config = VisionConfig(**struct_to_dict(config.attributes))
+        attrs = struct_to_dict(config.attributes)
+        unknown = sorted(set(attrs) - set(VisionConfig.model_fields))
+        if unknown:
+            LOGGER.warning(f"ignoring unknown config attributes: {', '.join(unknown)}")
+        self.config = VisionConfig(**attrs)
 
         with open(self.config.labels_path, "r") as f:
             self.labels = f.read().splitlines()
 
-        arch = get_architecture()
+        arch = (hailo_architecture() or "").strip().upper() or None
         if arch is None:
             LOGGER.warning(
                 "could not detect Hailo architecture; skipping the model/chip check"
@@ -180,12 +135,19 @@ class HailoRT(Vision, EasyResource):
         self.hailo = Hailo(self.model_path)
 
     async def get_camera_image(self, camera_name: str) -> ViamImage:
-        camera_resource = self.DEPS.get(Camera.get_resource_name(camera_name))
-        camera = cast(Camera, camera_resource)
+        camera = cast(Camera, self.DEPS.get(Camera.get_resource_name(camera_name)))
+        if camera is None:
+            raise ValueError(
+                f"camera {camera_name} is not available to this service; set camera_name or add it to depends_on"
+            )
         images, _ = await camera.get_images()
-        if not images:
-            raise ValueError(f"camera {camera_name} returned no images")
-        return images[0]
+        supported = (CameraMimeType.JPEG, CameraMimeType.PNG, CameraMimeType.VIAM_RGBA)
+        for image in images:
+            if image.mime_type in supported:
+                return image
+        raise ValueError(
+            f"camera {camera_name} returned no JPEG, PNG or RGBA image; got {[str(i.mime_type) for i in images]}"
+        )
 
     async def capture_all_from_camera(
         self,
@@ -202,22 +164,15 @@ class HailoRT(Vision, EasyResource):
         LOGGER.debug(
             f"Processing capture request for {camera_name} with arguments: return_image ({return_image}), return_classifications ({return_classifications}), return_detections ({ return_detections})"
         )
-        properties = await self.get_properties()
         result = CaptureAllResult()
         image = await self.get_camera_image(camera_name)
         if return_image:
             result.image = image
 
-        if return_detections and properties.detections_supported:
+        if return_detections:
             result.detections = await self.get_detections(image)
 
-        if return_classifications and properties.classifications_supported:
-            result.classifications = await self.get_classifications(image, 1)
-
         return result
-
-    def _get_label_for_index(self, index: int) -> str:
-        return self.labels[index]
 
     def _extract_detections(
         self, hailo_output, width, height, resized_width, resized_height
@@ -240,9 +195,6 @@ class HailoRT(Vision, EasyResource):
 
         for class_id, detections in enumerate(hailo_output):
             for detection in detections:
-                if len(detection) == 0:
-                    continue
-
                 score = detection[4]
                 if score >= self.threshold:
                     y0, x0, y1, x1 = detection[:4]
@@ -252,10 +204,12 @@ class HailoRT(Vision, EasyResource):
                     x1 = int(x1 * resized_width)
                     y1 = int(y1 * resized_height)
 
-                    x0 = max(0, int((x0 - pad_width) / scale))
-                    y0 = max(0, int(y0 / scale))
-                    x1 = min(width, int((x1 - pad_width) / scale))
-                    y1 = min(height, int(y1 / scale))
+                    x0 = min(width, max(0, int((x0 - pad_width) / scale)))
+                    y0 = min(height, max(0, int(y0 / scale)))
+                    x1 = min(width, max(0, int((x1 - pad_width) / scale)))
+                    y1 = min(height, max(0, int(y1 / scale)))
+                    if x1 <= x0 or y1 <= y0:
+                        continue
 
                     results.append(
                         Detection(
@@ -264,7 +218,11 @@ class HailoRT(Vision, EasyResource):
                             x_max=x1,
                             y_max=y1,
                             confidence=score,
-                            class_name=self._get_label_for_index(class_id),
+                            class_name=(
+                                self.labels[class_id]
+                                if class_id < len(self.labels)
+                                else str(class_id)
+                            ),
                         )
                     )
 
@@ -304,18 +262,23 @@ class HailoRT(Vision, EasyResource):
         extra: Optional[Mapping[str, ValueTypes]] = None,
         timeout: Optional[float] = None,
     ) -> List[Detection]:
-        processed_image, og_width, og_height, input_width, input_height = (
-            self._preprocess_image(image)
-        )
-        results = self.hailo.run(processed_image)
-        del processed_image
+        async with self._infer_lock:
+            # ponytail: a timed-out run keeps its worker thread; the next call can overlap it. Fine unless the driver hangs repeatedly.
+            try:
+                return await asyncio.wait_for(
+                    asyncio.to_thread(self._detect, image), INFERENCE_TIMEOUT_S
+                )
+            except TimeoutError:
+                raise TimeoutError(
+                    f"Hailo inference timed out after {INFERENCE_TIMEOUT_S:g} s"
+                ) from None
+
+    def _detect(self, image: ViamImage) -> List[Detection]:
+        frame, width, height, input_width, input_height = self._preprocess_image(image)
+        results = self.hailo.run(frame)
         if len(results) == 1:
             results = results[0]
-
-        detections = self._extract_detections(
-            results, og_width, og_height, input_width, input_height
-        )
-        return detections
+        return self._extract_detections(results, width, height, input_width, input_height)
 
     async def get_classifications_from_camera(
         self,
@@ -369,9 +332,21 @@ class HailoRT(Vision, EasyResource):
 
     def _close_hailo(self):
         hailo = getattr(self, "hailo", None)
-        if hailo is not None:
-            hailo.close()
-        self.hailo = None
+        try:
+            if hailo is not None:
+                hailo.close()
+        finally:
+            self.hailo = None
 
     async def close(self):
-        self._close_hailo()
+        acquired = False
+        try:
+            await asyncio.wait_for(self._infer_lock.acquire(), INFERENCE_TIMEOUT_S)
+            acquired = True
+        except TimeoutError:
+            LOGGER.warning("inference still running at close; closing Hailo anyway")
+        try:
+            self._close_hailo()
+        finally:
+            if acquired:
+                self._infer_lock.release()
