@@ -61,8 +61,10 @@ class Plan(NamedTuple):
     width: int
     dtype: np.dtype
     batched: bool
-    nms_name: str
+    nms_name: Optional[str]  # set for detection models
     labels: List[str]
+    cls_name: Optional[str] = None  # set for classification models
+    quant: Optional[dict] = None
 
 
 class HailoRT(Vision, EasyResource):
@@ -122,18 +124,26 @@ class HailoRT(Vision, EasyResource):
             )
         outputs = {o.name: struct_to_dict(o.extra) for o in md.output_info}
         nms = [n for n, e in outputs.items() if e.get("format") == "hailo_nms"]
-        if not nms:
+        others = [o for o in md.output_info if o.name not in nms]
+        if nms:
+            name = nms[0]
+        elif len(others) == 1 and (len(others[0].shape) == 1 or (len(others[0].shape) == 2 and others[0].shape[0] == 1)):
+            name = others[0].name
+        else:
             raise ValueError(
-                f"classification not supported yet; no hailo_nms output among {list(outputs)}"
+                f"no decodable output: expected one hailo_nms output or one (C,) / (1, C) classification output, found {[(o.name, list(o.shape)) for o in md.output_info]}"
             )
         inp = md.input_info[0]
         shape = tuple(inp.shape)
         if len(shape) not in (3, 4):
             raise ValueError(f"unsupported input shape {shape} for {inp.name}")
-        label_path = outputs[nms[0]].get("labels") or self.config.labels_path
+        label_path = outputs[name].get("labels") or self.config.labels_path
         with open(label_path) as f:
             labels = f.read().splitlines()
-        return Plan(inp.name, shape[-3], shape[-2], np.dtype(inp.data_type), len(shape) == 4, nms[0], labels)
+        return Plan(
+            inp.name, shape[-3], shape[-2], np.dtype(inp.data_type), len(shape) == 4,
+            name if nms else None, labels, None if nms else name, outputs[name].get("quantization"),
+        )
 
     async def get_camera_image(self, camera_name: str) -> ViamImage:
         camera = cast(Camera, self.DEPS.get(Camera.get_resource_name(camera_name)))
@@ -172,6 +182,8 @@ class HailoRT(Vision, EasyResource):
 
         if return_detections:
             result.detections = await self.get_detections(image)
+        if return_classifications:
+            result.classifications = await self.get_classifications(image, 1)
 
         return result
 
@@ -241,6 +253,8 @@ class HailoRT(Vision, EasyResource):
         timeout: Optional[float] = None,
     ) -> List[Detection]:
         plan = await self._ready
+        if plan.nms_name is None:
+            raise ValueError("this model supports classifications, not detections")
         frame, lb = await asyncio.to_thread(self._preprocess_image, image, plan)
         out = await self.mlmodel.infer({plan.input_name: frame}, timeout=rt.INFERENCE_TIMEOUT_S)
         return self._extract_detections(out[plan.nms_name], lb, plan.labels)
@@ -253,7 +267,7 @@ class HailoRT(Vision, EasyResource):
         extra: Optional[Mapping[str, ValueTypes]] = None,
         timeout: Optional[float] = None,
     ) -> List[Classification]:
-        raise NotImplementedError()
+        return await self.get_classifications(await self.get_camera_image(camera_name), count)
 
     async def get_classifications(
         self,
@@ -263,7 +277,21 @@ class HailoRT(Vision, EasyResource):
         extra: Optional[Mapping[str, ValueTypes]] = None,
         timeout: Optional[float] = None,
     ) -> List[Classification]:
-        raise NotImplementedError()
+        plan = await self._ready
+        if plan.cls_name is None:
+            raise ValueError("this model supports detections, not classifications")
+        frame, _ = await asyncio.to_thread(self._preprocess_image, image, plan)
+        out = await self.mlmodel.infer({plan.input_name: frame}, timeout=rt.INFERENCE_TIMEOUT_S)
+        scores = np.asarray(out[plan.cls_name], np.float64).reshape(-1)
+        if plan.quant:
+            scores = (scores - plan.quant["zero_point"]) * plan.quant["scale"]
+        if not ((scores >= 0).all() and (scores <= 1).all() and abs(scores.sum() - 1) <= 0.01):
+            e = np.exp(scores - scores.max())
+            scores = e / e.sum()
+        return [
+            Classification(class_name=plan.labels[i] if i < len(plan.labels) else str(i), confidence=float(scores[i]))
+            for i in np.argsort(-scores)[:count]
+        ]
 
     async def get_detections_3d(
         self,
@@ -291,11 +319,12 @@ class HailoRT(Vision, EasyResource):
     ) -> Vision.Properties:
         properties = Vision.Properties()
         properties.object_point_clouds_supported = False
-        properties.detections_supported = True
-        properties.classifications_supported = False
+        plan = await self._ready
+        properties.detections_supported = plan.nms_name is not None
+        properties.classifications_supported = plan.cls_name is not None
         return properties
 
     async def close(self):
         self._ready.cancel()
-        if self._shim:
+        if self._shim is not None:
             await self._shim.close()

@@ -49,15 +49,15 @@ def metadata(type="hailo", inputs=None, outputs=None):
 
 
 class FakeMLModel:
-    def __init__(self, md=None, out=BOX):
-        self._md, self.out, self.calls, self.closed = md or metadata(), out, [], False
+    def __init__(self, md=None, out=BOX, out_name="nms"):
+        self._md, self.out, self.out_name, self.calls, self.closed = md or metadata(), out, out_name, [], False
 
     async def metadata(self):
         return self._md
 
     async def infer(self, tensors, *, timeout=None):
         self.calls.append((tensors, timeout))
-        return {"nms": self.out}
+        return {self.out_name: self.out}
 
     async def close(self):
         self.closed = True
@@ -230,7 +230,7 @@ def test_uses_named_mlmodel_dependency(monkeypatch):
     [
         (metadata(type="tflite"), "tflite"),
         (metadata(inputs=[tensor("a", [8, 8, 3]), tensor("b", [8, 8, 3])]), "one input.*2"),
-        (metadata(outputs=[tensor("x", [4]), tensor("y", [4])]), "classification not supported yet.*x.*y"),
+        (metadata(outputs=[tensor("x", [4]), tensor("y", [4])]), "no decodable output.*x.*y"),
     ],
 )
 def test_unusable_model_errors_on_every_call(md, match, monkeypatch):
@@ -394,3 +394,75 @@ def test_close_waits_for_inflight_inference(fake_hailo, tmp_path):
 
     asyncio.run(go())
     assert fake_hailo.released == 1
+
+
+def cls_ml(out, dtype="float32", n=4, **extra):
+    md = metadata(outputs=[tensor("logits", [1, n], dtype, labels="assets/coco.txt", **extra)])
+    return FakeMLModel(md, out=np.asarray(out, dtype), out_name="logits")
+
+
+def classify(ml, count=2, image=None):
+    return serve(lambda svc: svc.get_classifications(image or png(32, 32), count), ml=ml)
+
+
+def test_classification_top_k_dequantizes():
+    ml = cls_ml([[0, 13, 225, 12]], "uint8", quantization={"scale": 0.004, "zero_point": 0})
+    top = classify(ml)
+    assert [c.class_name for c in top] == ["car", "bicycle"]  # coco.txt entries 2 and 1
+    assert top[0].confidence == pytest.approx(0.9) and top[1].confidence == pytest.approx(0.052)
+
+
+def test_classification_softmax_applied_to_logits():
+    top = classify(cls_ml([[1.0, 2.0, 3.0, 0.0]]), count=4)
+    e = np.exp([1.0, 2.0, 3.0, 0.0])
+    assert [c.confidence for c in top] == pytest.approx(sorted(e / e.sum(), reverse=True))
+    assert top[0].class_name == "car"
+
+
+def test_classification_probabilities_not_re_softmaxed():
+    top = classify(cls_ml([0.1, 0.2, 0.6, 0.1]), count=4)  # 1-D output also accepted by decode
+    assert [c.confidence for c in top] == pytest.approx([0.6, 0.2, 0.1, 0.1])
+
+
+def test_classification_unlabelled_class_uses_index():
+    top = classify(cls_ml([0.0] * 99 + [1.0], n=100), count=1)
+    assert top[0].class_name == "99" and top[0].confidence == pytest.approx(1.0)
+
+
+def test_classification_keeps_scores_below_threshold():
+    assert len(classify(cls_ml([[0.25] * 4]), count=4)) == 4
+
+
+def test_properties_reflect_model():
+    assert serve(lambda svc: svc.get_properties()).detections_supported
+    p = serve(lambda svc: svc.get_properties(), ml=cls_ml([[0.5, 0.5, 0, 0]]))
+    assert p.classifications_supported and not p.detections_supported
+    p = serve(lambda svc: svc.get_properties())
+    assert not p.classifications_supported
+
+
+def test_wrong_task_raises():
+    with pytest.raises(ValueError, match="detections"):
+        serve(lambda svc: svc.get_classifications(png(32, 32), 1))
+    with pytest.raises(ValueError, match="classifications"):
+        serve(lambda svc: svc.get_detections(png(32, 32)), ml=cls_ml([[1.0, 0, 0, 0]]))
+
+
+def test_capture_all_returns_classifications():
+    cam = fake_camera(images=[jpeg_image(64, 48)])
+    result = serve(
+        lambda svc: svc.capture_all_from_camera("cam", return_classifications=True),
+        ml=cls_ml([[0.1, 0.2, 0.6, 0.1]]),
+        deps={Camera.get_resource_name("cam"): cam},
+    )
+    assert [c.class_name for c in result.classifications] == ["car"]
+
+
+def test_get_classifications_from_camera():
+    cam = fake_camera(images=[jpeg_image(64, 48)])
+    top = serve(
+        lambda svc: svc.get_classifications_from_camera("cam", 2),
+        ml=cls_ml([[0.1, 0.2, 0.6, 0.1]]),
+        deps={Camera.get_resource_name("cam"): cam},
+    )
+    assert len(top) == 2
