@@ -1,6 +1,5 @@
 import asyncio
-import os
-from typing import ClassVar, List, Literal, Mapping, Optional, Self, Sequence, Tuple, cast
+from typing import ClassVar, List, Literal, Mapping, NamedTuple, Optional, Self, Sequence, Tuple, cast
 
 from viam.components.camera import Camera
 from viam.logging import getLogger
@@ -12,26 +11,58 @@ from viam.proto.service.vision import Classification, Detection, Detection3D
 from viam.resource.base import ResourceBase
 from viam.resource.easy_resource import EasyResource
 from viam.resource.types import Model, ModelFamily
+from viam.services.mlmodel import MLModel
 from viam.services.vision import Vision, CaptureAllResult
-from viam.utils import ValueTypes, struct_to_dict
-
-from picamera2.devices import Hailo
+from viam.utils import ValueTypes, dict_to_struct, struct_to_dict
 
 import hailo_runtime as rt
+from hailo_mlmodel import HailoMLModel
 
-
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 import numpy as np
 from PIL import Image
 
 LOGGER = getLogger(__name__)
 
+
 class VisionConfig(BaseModel):
     model: Optional[Literal[tuple(rt.MODEL_FAMILIES)]] = None
+    mlmodel_name: Optional[str] = None
     camera_name: Optional[str] = None
     labels_path: str = Field(default="assets/coco.txt")
     default_minimum_confidence: float = Field(le=1.0, ge=0.0, default=0.50)
+    color_order: Literal["bgr", "rgb"] = "bgr"
+    resize_mode: Literal["letterbox_top", "letterbox_center", "stretch"] = "letterbox_top"
+
+    @model_validator(mode="after")
+    def _one_source(self):
+        if self.model and self.mlmodel_name:
+            raise ValueError("set either model or mlmodel_name, not both")
+        return self
+
+
+class Letterbox(NamedTuple):
+    """Maps normalised boxes on the model input back to pixels of the source image."""
+
+    width: int
+    height: int
+    scale_x: float
+    scale_y: float
+    pad_x: int
+    pad_y: int
+    input_width: int
+    input_height: int
+
+
+class Plan(NamedTuple):
+    input_name: str
+    height: int
+    width: int
+    dtype: np.dtype
+    batched: bool
+    nms_name: str
+    labels: List[str]
 
 
 class HailoRT(Vision, EasyResource):
@@ -49,40 +80,62 @@ class HailoRT(Vision, EasyResource):
     def validate_config(
         cls, config: ComponentConfig
     ) -> Tuple[Sequence[str], Sequence[str]]:
-        camera_name = VisionConfig(**struct_to_dict(config.attributes)).camera_name
-        return ([camera_name] if camera_name else []), []
+        cfg = VisionConfig(**struct_to_dict(config.attributes))
+        return [n for n in (cfg.camera_name, cfg.mlmodel_name) if n], []
 
     def reconfigure(
         self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ):
-        self._infer_lock = asyncio.Lock()
-        self._close_hailo()
+        self._close_shim()
+        if getattr(self, "_ready", None):
+            self._ready.cancel()
         self.DEPS = dependencies
         attrs = struct_to_dict(config.attributes)
         unknown = sorted(set(attrs) - set(VisionConfig.model_fields))
         if unknown:
             LOGGER.warning(f"ignoring unknown config attributes: {', '.join(unknown)}")
         self.config = VisionConfig(**attrs)
-
-        with open(self.config.labels_path, "r") as f:
-            self.labels = f.read().splitlines()
-
-        arch = (rt.hailo_architecture() or "").upper() or None
-        if arch is None:
-            LOGGER.warning(
-                "could not detect Hailo architecture; skipping the model/chip check"
-                + ("" if self.config.model else "; using yolov8s_h8l")
-            )
-        else:
-            LOGGER.info(f"detected Hailo architecture {arch}")
-        model = rt.resolve_model(self.config.model, arch)
-        self.model_path = f"{rt.MODELS_DIR}/{model}.hef"
-        if not os.path.exists(self.model_path):
-            raise FileNotFoundError(
-                f"{self.model_path} not found; install the hailo-models package"
-            )
         self.threshold = self.config.default_minimum_confidence
-        self.hailo = Hailo(self.model_path)
+
+        if self.config.mlmodel_name:
+            self.mlmodel = dependencies[MLModel.get_resource_name(self.config.mlmodel_name)]
+        else:
+            shim = {"label_path": self.config.labels_path}
+            if self.config.model:
+                shim["model"] = self.config.model
+            self.mlmodel = self._shim = HailoMLModel.new(
+                ComponentConfig(name=f"{config.name}-mlmodel", attributes=dict_to_struct(shim)), {}
+            )
+        self._ready = asyncio.get_running_loop().create_task(self._load_plan())
+        self._ready.add_done_callback(self._log_plan_error)
+
+    @staticmethod
+    def _log_plan_error(task: "asyncio.Task"):
+        if not task.cancelled() and task.exception():
+            LOGGER.error(f"cannot use the ML model service: {task.exception()}")
+
+    async def _load_plan(self) -> Plan:
+        md = await self.mlmodel.metadata()
+        if md.type != "hailo":
+            raise ValueError(f"ML model service has type {md.type!r}, expected 'hailo'")
+        if len(md.input_info) != 1:
+            raise ValueError(
+                f"expected a model with one input, found {len(md.input_info)}: {[i.name for i in md.input_info]}"
+            )
+        outputs = {o.name: struct_to_dict(o.extra) for o in md.output_info}
+        nms = [n for n, e in outputs.items() if e.get("format") == "hailo_nms"]
+        if not nms:
+            raise ValueError(
+                f"classification not supported yet; no hailo_nms output among {list(outputs)}"
+            )
+        inp = md.input_info[0]
+        shape = tuple(inp.shape)
+        if len(shape) not in (3, 4):
+            raise ValueError(f"unsupported input shape {shape} for {inp.name}")
+        label_path = outputs[nms[0]].get("labels") or self.config.labels_path
+        with open(label_path) as f:
+            labels = f.read().splitlines()
+        return Plan(inp.name, shape[-3], shape[-2], np.dtype(inp.data_type), len(shape) == 4, nms[0], labels)
 
     async def get_camera_image(self, camera_name: str) -> ViamImage:
         camera = cast(Camera, self.DEPS.get(Camera.get_resource_name(camera_name)))
@@ -124,77 +177,54 @@ class HailoRT(Vision, EasyResource):
 
         return result
 
-    def _extract_detections(
-        self, hailo_output, width, height, resized_width, resized_height
-    ) -> List[Detection]:
-        if not isinstance(hailo_output, (list, tuple)) or not all(
-            np.size(e) == 0 or (np.ndim(e) == 2 and np.shape(e)[1] == 5)
-            for e in hailo_output
-        ):
-            try:
-                shape = np.shape(hailo_output)
-            except ValueError:  # ragged list
-                shape = [np.shape(e) for e in hailo_output]
-            raise ValueError(
-                f"unrecognized Hailo output: type {type(hailo_output).__name__}, shape {shape}"
-            )
-
+    def _extract_detections(self, nms, lb: Letterbox, labels: List[str]) -> List[Detection]:
+        nms = np.asarray(nms)
+        if nms.ndim != 2 or nms.shape[1] != 6:
+            raise ValueError(f"unrecognized NMS output: shape {nms.shape}, expected (N, 6)")
         results: List[Detection] = []
-        scale = min(resized_width / width, resized_height / height)
-        pad_width = (resized_width - int(width * scale)) // 2
-
-        for class_id, detections in enumerate(hailo_output):
-            for detection in detections:
-                score = detection[4]
-                if score >= self.threshold:
-                    y0, x0, y1, x1 = detection[:4]
-
-                    x0 = int(x0 * resized_width)
-                    y0 = int(y0 * resized_height)
-                    x1 = int(x1 * resized_width)
-                    y1 = int(y1 * resized_height)
-
-                    x0 = min(width, max(0, int((x0 - pad_width) / scale)))
-                    y0 = min(height, max(0, int(y0 / scale)))
-                    x1 = min(width, max(0, int((x1 - pad_width) / scale)))
-                    y1 = min(height, max(0, int(y1 / scale)))
-                    if x1 <= x0 or y1 <= y0:
-                        continue
-
-                    results.append(
-                        Detection(
-                            x_min=x0,
-                            y_min=y0,
-                            x_max=x1,
-                            y_max=y1,
-                            confidence=score,
-                            class_name=(
-                                self.labels[class_id]
-                                if class_id < len(self.labels)
-                                else str(class_id)
-                            ),
-                        )
-                    )
-
+        for y0, x0, y1, x1, score, class_id in nms:
+            if score < self.threshold:
+                continue
+            x0 = min(lb.width, max(0, int((int(x0 * lb.input_width) - lb.pad_x) / lb.scale_x)))
+            y0 = min(lb.height, max(0, int((int(y0 * lb.input_height) - lb.pad_y) / lb.scale_y)))
+            x1 = min(lb.width, max(0, int((int(x1 * lb.input_width) - lb.pad_x) / lb.scale_x)))
+            y1 = min(lb.height, max(0, int((int(y1 * lb.input_height) - lb.pad_y) / lb.scale_y)))
+            if x1 <= x0 or y1 <= y0:
+                continue
+            class_id = int(class_id)
+            results.append(
+                Detection(
+                    x_min=x0,
+                    y_min=y0,
+                    x_max=x1,
+                    y_max=y1,
+                    confidence=score,
+                    class_name=labels[class_id] if class_id < len(labels) else str(class_id),
+                )
+            )
         return results
 
-    def _preprocess_image(self, image: ViamImage) -> tuple[np.ndarray, int, int, int, int]:
-        input_height, input_width, _ = self.hailo.get_input_shape()
+    def _preprocess_image(self, image: ViamImage, plan: Plan) -> tuple[np.ndarray, Letterbox]:
         pil_image = viam_to_pil_image(image).convert("RGB")
-        image_width, image_height = pil_image.size
-        scale = min(input_width / image_width, input_height / image_height)
-        new_width = int(image_width * scale)
-        new_height = int(image_height * scale)
-
-        LOGGER.debug(
-            f"Input size: ({input_width, input_height}), Image size: ({image_height, image_width})"
-        )
-        resized = pil_image.resize((new_width, new_height), Image.BICUBIC)
-        canvas = Image.new("RGB", (input_width, input_height))
-        canvas.paste(resized, ((input_width - new_width) // 2, 0))
-        frame = np.ascontiguousarray(np.asarray(canvas)[:, :, ::-1])  # RGB -> BGR
-
-        return frame, image_width, image_height, input_width, input_height
+        w, h = pil_image.size
+        iw, ih = plan.width, plan.height
+        mode = self.config.resize_mode
+        if mode == "stretch":
+            canvas = pil_image.resize((iw, ih), Image.BICUBIC)
+            lb = Letterbox(w, h, iw / w, ih / h, 0, 0, iw, ih)
+        else:
+            scale = min(iw / w, ih / h)
+            nw, nh = int(w * scale), int(h * scale)
+            canvas = Image.new("RGB", (iw, ih))
+            pad_x, pad_y = (iw - nw) // 2, (ih - nh) // 2 if mode == "letterbox_center" else 0
+            canvas.paste(pil_image.resize((nw, nh), Image.BICUBIC), (pad_x, pad_y))
+            lb = Letterbox(w, h, scale, scale, pad_x, pad_y, iw, ih)
+        frame = np.asarray(canvas)
+        if self.config.color_order == "bgr":
+            frame = frame[:, :, ::-1]
+        if plan.batched:
+            frame = frame[None]
+        return np.ascontiguousarray(frame, dtype=plan.dtype), lb
 
     async def get_detections_from_camera(
         self,
@@ -212,23 +242,10 @@ class HailoRT(Vision, EasyResource):
         extra: Optional[Mapping[str, ValueTypes]] = None,
         timeout: Optional[float] = None,
     ) -> List[Detection]:
-        async with self._infer_lock:
-            # ponytail: a timed-out run keeps its worker thread; the next call can overlap it. Fine unless the driver hangs repeatedly. close() may then free the device under the still-running thread, and hailo.close() blocks the loop if the driver is hung.
-            try:
-                return await asyncio.wait_for(
-                    asyncio.to_thread(self._detect, image), rt.INFERENCE_TIMEOUT_S
-                )
-            except TimeoutError:
-                raise TimeoutError(
-                    f"Hailo inference timed out after {rt.INFERENCE_TIMEOUT_S:g} s"
-                ) from None
-
-    def _detect(self, image: ViamImage) -> List[Detection]:
-        frame, width, height, input_width, input_height = self._preprocess_image(image)
-        results = self.hailo.run(frame)
-        if len(results) == 1:
-            results = results[0]
-        return self._extract_detections(results, width, height, input_width, input_height)
+        plan = await self._ready
+        frame, lb = await asyncio.to_thread(self._preprocess_image, image, plan)
+        out = await self.mlmodel.infer({plan.input_name: frame}, timeout=rt.INFERENCE_TIMEOUT_S)
+        return self._extract_detections(out[plan.nms_name], lb, plan.labels)
 
     async def get_classifications_from_camera(
         self,
@@ -280,23 +297,11 @@ class HailoRT(Vision, EasyResource):
         properties.classifications_supported = False
         return properties
 
-    def _close_hailo(self):
-        hailo = getattr(self, "hailo", None)
-        try:
-            if hailo is not None:
-                hailo.close()
-        finally:
-            self.hailo = None
+    def _close_shim(self):
+        shim, self._shim = getattr(self, "_shim", None), None
+        if shim is not None:
+            shim._close_model()  # sync, so a reconfigure can release the device before reopening
 
     async def close(self):
-        acquired = False
-        try:
-            await asyncio.wait_for(self._infer_lock.acquire(), rt.INFERENCE_TIMEOUT_S)
-            acquired = True
-        except TimeoutError:
-            LOGGER.warning("inference still running at close; closing Hailo anyway")
-        try:
-            self._close_hailo()
-        finally:
-            if acquired:
-                self._infer_lock.release()
+        self._ready.cancel()
+        self._close_shim()
