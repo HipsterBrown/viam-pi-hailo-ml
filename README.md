@@ -1,6 +1,6 @@
 # `pi-hailo-ml` module
 
-This [module](https://docs.viam.com/registry/modular-resources/) implements the [`rdk:service:vision` API](https://docs.viam.com/appendix/apis/services/vision/) for the [Raspberry Pi AI Kit](https://www.raspberrypi.com/documentation/accessories/ai-kit.html#ai-kit) and [Raspberry Pi AI HAT+](https://www.raspberrypi.com/documentation/accessories/ai-hat-plus.html#ai-hat-plus).
+This [module](https://docs.viam.com/registry/modular-resources/) implements the [`rdk:service:vision`](https://docs.viam.com/appendix/apis/services/vision/) and [`rdk:service:mlmodel`](https://docs.viam.com/appendix/apis/services/mlmodel/) APIs for the [Raspberry Pi AI Kit](https://www.raspberrypi.com/documentation/accessories/ai-kit.html#ai-kit) and [Raspberry Pi AI HAT+](https://www.raspberrypi.com/documentation/accessories/ai-hat-plus.html#ai-hat-plus).
 
 With this model, you can perform efficient AI inferencing, such as real-time object detection, while using minimum CPU resources compared to inferencing directly on the CPU.
 
@@ -20,7 +20,7 @@ The same apt packages are used on Bookworm and Trixie. Install them and reboot:
 ```console
 sudo apt update
 sudo apt install dkms
-sudo apt install hailo-all hailo-models python3-picamera2 python3-venv
+sudo apt install hailo-all hailo-models python3-venv
 sudo reboot
 ```
 
@@ -29,6 +29,8 @@ After the reboot, check that the module can see the chip:
 ```console
 hailortcli fw-control identify
 ```
+
+`python3-picamera2` is no longer needed.
 
 The module's setup step installs `python3-venv` itself if it is missing, but no other apt packages. If another prerequisite is missing, setup stops and tells you which one.
 
@@ -44,8 +46,11 @@ The following attributes are available for `hipsterbrown:vision:hailo-rt` vision
 | Name    | Type   | Required?    | Default | Description |
 | ------- | ------ | ------------ | ------- | ----------- |
 | `camera_name` | string | Optional | none | Name of the camera to read images from. Set it, or add the camera to `depends_on`, to use the `*_from_camera` calls |
-| `model` | string * | Optional     | chosen by chip (see below) | Which pre-compiled ML model to use |
+| `mlmodel_name` | string | Optional | none | Name of a `hipsterbrown:pi-hailo-ml:hailo-mlmodel` service to decode. Must be this module's service. The vision service waits for it to start. Not allowed together with `model` |
+| `model` | string * | Optional     | chosen by chip (see below) | Which pre-compiled ML model to use (when `mlmodel_name` is not set) |
 | `labels_path` | string | Optional | 'assets/coco.txt' | Path to plain text file with the list of associated image labels for the model |
+| `color_order` | string | Optional | `bgr` | `bgr` or `rgb`: channel order the model expects |
+| `resize_mode` | string | Optional | `letterbox_top` | `letterbox_top`, `letterbox_center` or `stretch`: how images are fitted to the model input |
 | `default_minimum_confidence` | number | Optional | 0.50 | Number between 0 and 1 as a minimum percentage of confidence for the returned outputs from the model |
 
 _* This value must be one of the pre-compiled models for your chip, see below._
@@ -76,22 +81,65 @@ Hailo-8L models also run on a Hailo-8. Hailo-8 models do not run on a Hailo-8L.
 }
 ```
 
-### Next steps
+Detections are returned sorted by score, highest first.
 
-Compile other ML models you've trained or found from a model zoo like [HuggingFace](https://huggingface.co/models?pipeline_tag=image-classification&sort=trending). https://github.com/hailo-ai/hailo-rpi5-examples?tab=readme-ov-file#hailo-dataflow-compiler-dfc
+To use your own model, or to share one model between services, pair the vision service with the ML model service below:
 
-_Guide coming soon._
+```json
+{
+    "mlmodel_name": "my-hailo-model",
+    "camera_name": "my-camera",
+    "color_order": "rgb"
+}
+```
 
-Add support for custom model paths to use any supported models from the [Hailo Model Zoo](https://github.com/hailo-ai/hailo_model_zoo).
+Configs without `mlmodel_name` keep working as before: the vision service creates its own model from `model` and `labels_path`.
+
+Detection models return detections. Classification models return classifications via `get_classifications`. `capture_all` skips whichever task the model does not support. A model without `labels` in its metadata falls back to the vision `labels_path`, which defaults to the COCO labels, so set `label_path` on the ML model service (or `labels_path` on the vision service) for models with other classes.
+
+## Configure the Hailo ML model service
+
+Add the `hipsterbrown:pi-hailo-ml:hailo-mlmodel` service (`rdk:service:mlmodel`) to run a Hailo HEF model and call it with `infer()`. Inputs must already be the model's size and dtype; the service does no resizing or conversion, and a wrong name, shape or dtype raises a `ValueError` naming what the model expects.
+
+### Attributes
+
+| Name | Type | Required? | Default | Description |
+| ---- | ---- | --------- | ------- | ----------- |
+| `model_path` | string | Optional | none | Path to a `.hef` file, for example `${packages.ml_model.<name>}/model.hef` |
+| `model` | string | Optional | chosen by chip | A pre-compiled model name from `hailo-models` (see above). Not allowed together with `model_path` |
+| `label_path` | string | Optional | see below | Path to a text file with one label per line |
+
+Labels are looked up in this order: `label_path`; for `model_path`, a `labels.txt` next to the `.hef`; for `model`, `assets/coco.txt`. With `model_path` and neither, there are no labels.
+
+### Example configuration
+
+Using a model from the Viam registry:
+
+```json
+{
+    "model_path": "${packages.ml_model.my-hef-model}/model.hef",
+    "label_path": "${packages.ml_model.my-hef-model}/labels.txt"
+}
+```
+
+### Metadata conventions
+
+`metadata()` reports `type` `hailo`. Per-tensor `extra` fields:
+
+- `format`: `hailo_nms` on NMS outputs. These are flattened to a float32 `(N, 6)` tensor of `y_min, x_min, y_max, x_max, score, class_id`, normalised 0 to 1 and sorted by score. Shape is `(-1, 6)`; an empty result is `(0, 6)`.
+- `quantization`: `{"scale", "zero_point"}` on quantized tensors.
+- `labels`: on outputs, a file path on the machine running the module, not the label contents.
+
+Outputs without `quantization` keep their native dtype.
 
 ## Troubleshooting
 
 **Setup stops with `missing: ...`**
 
-Setup checks for `hailo_platform`, `picamera2.devices.Hailo`, `python3-venv` (installed automatically if missing) and `/usr/share/hailo-models`. Each missing item is printed on its own `missing:` line. Install the packages, then restart viam-server (`sudo systemctl restart viam-agent`) or use the machine's restart in the Viam app:
+Setup checks for `hailo_platform`, `python3-venv` (installed automatically if missing) and `/usr/share/hailo-models`. Each missing item is printed on its own `missing:` line. Install the packages, then restart viam-server (`sudo systemctl restart viam-agent`) or use the machine's restart in the Viam app:
 
 ```console
-sudo apt install hailo-all hailo-models python3-picamera2 python3-venv
+sudo apt install hailo-all hailo-models python3-venv
 ```
 
 **`Hailo-10H support is coming in 0.2.1`**
@@ -110,9 +158,9 @@ Run `sudo apt update` and try again. This is common on a fresh Trixie install.
 
 The configured `model` does not match the chip in your board. Remove `model` to use the default for your chip, or pick one from the list above.
 
-**`unrecognized Hailo output`**
+**`no decodable output` (vision service logs)**
 
-The model returned something other than detections. Use one of the listed detection models.
+The ML model service named by `mlmodel_name` returned something the vision service cannot decode. It needs one input and either one `hailo_nms` output or one classification output. Every vision call raises the same error until it is fixed. Also check that `mlmodel_name` names a `hipsterbrown:pi-hailo-ml:hailo-mlmodel` service, not another ML model service.
 
 **Mis-matching Hailo firmware and drivers**
 

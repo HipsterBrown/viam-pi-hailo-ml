@@ -14,7 +14,6 @@ rm -rf .venv
 # The apt-installed Hailo stack must already be present; only python3-venv is installed here.
 missing=()
 err=$("$SYSTEM_PYTHON" -c "import hailo_platform" 2>&1 >/dev/null) || missing+=("hailo_platform ($(printf '%s\n' "$err" | tail -n1))")
-err=$("$SYSTEM_PYTHON" -c "from picamera2.devices import Hailo" 2>&1 >/dev/null) || missing+=("picamera2.devices.Hailo ($(printf '%s\n' "$err" | tail -n1))")
 if ! "$SYSTEM_PYTHON" -c "import ensurepip" 2>/dev/null; then
   echo "Installing python3-venv"
   err=$(DEBIAN_FRONTEND=noninteractive $APT_GET install -y -qq -o DPkg::Lock::Timeout=60 python3-venv 2>&1 >/dev/null) \
@@ -28,7 +27,7 @@ if [ "${#missing[@]}" -gt 0 ]; then
     echo "missing: $item"
   done
   echo "Install the prerequisites, then restart viam-server (sudo systemctl restart viam-agent) or use the machine's restart in the Viam app:"
-  echo "  sudo apt install hailo-all hailo-models python3-picamera2 python3-venv"
+  echo "  sudo apt install hailo-all hailo-models python3-venv"
   echo "  (or hailo-h10-all instead of hailo-all for the AI HAT+ 2)"
   exit 1
 fi

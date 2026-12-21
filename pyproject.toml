@@ -1,6 +1,6 @@
 [project]
 name = "pi-hailo-ml"
-version = "0.2.0"
+version = "0.3.0"
 description = "Viam modular resource for using CV models on Raspberry Pi AI Kit/HAT hardware"
 readme = "README.md"
 requires-python = ">=3.11"
