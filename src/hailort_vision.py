@@ -86,9 +86,6 @@ class HailoRT(Vision, EasyResource):
     def reconfigure(
         self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ):
-        self._close_shim()
-        if getattr(self, "_ready", None):
-            self._ready.cancel()
         self.DEPS = dependencies
         attrs = struct_to_dict(config.attributes)
         unknown = sorted(set(attrs) - set(VisionConfig.model_fields))
@@ -97,6 +94,7 @@ class HailoRT(Vision, EasyResource):
         self.config = VisionConfig(**attrs)
         self.threshold = self.config.default_minimum_confidence
 
+        self._shim = None
         if self.config.mlmodel_name:
             self.mlmodel = dependencies[MLModel.get_resource_name(self.config.mlmodel_name)]
         else:
@@ -297,11 +295,7 @@ class HailoRT(Vision, EasyResource):
         properties.classifications_supported = False
         return properties
 
-    def _close_shim(self):
-        shim, self._shim = getattr(self, "_shim", None), None
-        if shim is not None:
-            shim._close_model()  # sync, so a reconfigure can release the device before reopening
-
     async def close(self):
         self._ready.cancel()
-        self._close_shim()
+        if self._shim:
+            await self._shim.close()

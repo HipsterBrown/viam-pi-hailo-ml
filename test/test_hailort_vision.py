@@ -374,3 +374,23 @@ def test_decode_clamps_all_edges():
 def test_label_falls_back_to_class_id():
     dets = decode(build_sync(), [[0.0, 0.5, 0.5, 1.0, 0.9, 0], [0.0, 0.5, 0.5, 1.0, 0.9, 1]])
     assert [d.class_name for d in dets] == ["person", "1"]
+
+
+def test_close_waits_for_inflight_inference(fake_hailo, tmp_path):
+    fake_hailo.add_hef(
+        tmp_path / "yolov8s_h8l.hef",
+        inputs=[("input", (640, 640, 3), np.uint8)],
+        outputs=[("nms", (80, 5, 100), np.float32, True)],
+    )
+
+    async def go():
+        svc = HailoRT.new(make_config({}), {})
+        await svc._shim._infer_lock.acquire()  # stands in for an in-flight inference
+        closing = asyncio.create_task(svc.close())
+        await asyncio.sleep(0.05)
+        assert not closing.done() and fake_hailo.released == 0
+        svc._shim._infer_lock.release()
+        await closing
+
+    asyncio.run(go())
+    assert fake_hailo.released == 1
