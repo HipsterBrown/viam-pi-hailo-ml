@@ -1,14 +1,18 @@
 [project]
 name = "pi-hailo-ml"
-version = "0.1.0"
+version = "0.2.0"
 description = "Viam modular resource for using CV models on Raspberry Pi AI Kit/HAT hardware"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 dependencies = [
-    "numpy==1.26.4",
-    "opencv-python>=4.10.0.84",
-    "pillow>=11.1.0",
     "pydantic>=2.10.3",
-    "typing-extensions>=4.12.2",
-    "viam-sdk==0.37.0",
+    "pillow>=11.1.0",
+    "viam-sdk==0.86.1",
 ]
+
+[dependency-groups]
+dev = ["pytest", "numpy"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["test"]
