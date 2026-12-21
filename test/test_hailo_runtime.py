@@ -116,15 +116,30 @@ def test_infer_rejects_bad_input(hef, tensors, match):
 
 def test_shared_device_refcount(hef, fake_hailo):
     a, b = rt.HailoModel(hef), rt.HailoModel(hef)
-    assert fake_hailo.created == 1
-    a.close()
-    assert fake_hailo.released == 0
-    assert b.infer({"in": frame()})
+    try:
+        assert fake_hailo.created == 1
+        a.close()
+        assert fake_hailo.released == 0
+        out = b.infer({"in": frame()})
+        assert out["raw"].shape == (4,) and out["nms"].shape == (2, 6)
+    finally:
+        a.close()
+        b.close()
+    assert fake_hailo.released == 1
     b.close()
     assert fake_hailo.released == 1
-    a.close()
-    b.close()
-    assert fake_hailo.released == 1
+
+
+def test_infer_passes_caller_tensor_and_rejects_closed(hef, fake_hailo):
+    m = rt.HailoModel(hef)
+    x = np.full((640, 640, 3), 7, np.uint8)
+    try:
+        m.infer({"in": x})
+        np.testing.assert_array_equal(fake_hailo.last_inputs["in"], x)
+    finally:
+        m.close()
+    with pytest.raises(RuntimeError, match="model is closed"):
+        m.infer({"in": x})
 
 
 # --- moved from test_hailort_vision.py ---

@@ -26,6 +26,7 @@ class FakeHailo:
         self.hefs = {}
         self.created = 0
         self.released = 0
+        self.last_inputs = {}
 
     def add_hef(self, path, inputs, outputs, quant=None, results=None):
         self.hefs[str(path)] = NS(inputs=inputs, outputs=outputs, quant=quant or {}, results=results or {})
@@ -94,6 +95,7 @@ class _Configured:
         return _Bindings(output_buffers)
 
     def run(self, bindings, timeout_ms):
+        _state.last_inputs = {n: b.value for n, b in bindings[0].inputs.items()}
         for name, value in self.spec.results.items():
             bindings[0].outputs[name].value = value
 
@@ -105,6 +107,9 @@ class _InferModel:
         self._out = {n: _Stream(s, d) for n, s, d, _ in spec.outputs}
         self.input_names = list(self._in)
         self.output_names = list(self._out)
+
+    def set_batch_size(self, n):
+        assert n == 1
 
     def input(self, name=None):
         return self._in[name or self.input_names[0]]

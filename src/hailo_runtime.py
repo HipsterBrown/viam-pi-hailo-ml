@@ -160,10 +160,14 @@ class HailoModel:
         self._closed = False
         try:
             self._model = device.create_infer_model(hef_path)
+            self._model.set_batch_size(1)
             nms = {n: "NMS" in i.format.order.name for n, i in out_infos.items()}
+            for name in self._model.input_names:
+                self._model.input(name).set_format_type(in_infos[name].format.type)
             for name in self._model.output_names:
-                if nms[name]:
-                    self._model.output(name).set_format_type(FormatType.FLOAT32)
+                self._model.output(name).set_format_type(
+                    FormatType.FLOAT32 if nms[name] else out_infos[name].format.type
+                )
             self.inputs = [
                 self._spec(self._model.input(n), in_infos[n], False)
                 for n in self._model.input_names
@@ -185,6 +189,8 @@ class HailoModel:
         return TensorSpec(info.name, tuple(stream.shape), dtype, quant, nms)
 
     def infer(self, tensors: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
+        if self._closed:
+            raise RuntimeError("model is closed")
         specs = {s.name: s for s in self.inputs}
         if set(tensors) != set(specs):
             raise ValueError(f"expected inputs {sorted(specs)}, got {sorted(tensors)}")
@@ -198,7 +204,7 @@ class HailoModel:
             output_buffers={s.name: np.empty(s.shape, s.dtype) for s in self.outputs}
         )
         for name, t in tensors.items():
-            bindings.input(name).set_buffer(t)
+            bindings.input(name).set_buffer(np.ascontiguousarray(t))
         self._configured.run([bindings], INFERENCE_TIMEOUT_S * 1000)
         return {
             s.name: flatten_nms(bindings.output(s.name).get_buffer())
