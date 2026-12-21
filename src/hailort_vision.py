@@ -19,6 +19,7 @@ from picamera2.devices import Hailo
 from pydantic import BaseModel, Field
 
 import numpy as np
+from PIL import Image
 
 LOGGER = getLogger(__name__)
 
@@ -180,10 +181,9 @@ class HailoRT(Vision, EasyResource):
         return results
 
     def _preprocess_image(self, image: ViamImage) -> tuple[np.ndarray, int, int, int, int]:
-        import cv2  # replaced by Pillow in a later task
-
         input_height, input_width, _ = self.hailo.get_input_shape()
-        image_height, image_width = image.height, image.width
+        pil_image = viam_to_pil_image(image).convert("RGB")
+        image_width, image_height = pil_image.size
         scale = min(input_width / image_width, input_height / image_height)
         new_width = int(image_width * scale)
         new_height = int(image_height * scale)
@@ -191,24 +191,12 @@ class HailoRT(Vision, EasyResource):
         LOGGER.debug(
             f"Input size: ({input_width, input_height}), Image size: ({image_height, image_width})"
         )
-        pil_image = viam_to_pil_image(image)
-        opencv_image = cv2.cvtColor(np.array(pil_image), cv2.COLOR_RGB2BGR)
-        del pil_image
-        resized_image = cv2.resize(
-            opencv_image, (new_width, new_height), interpolation=cv2.INTER_CUBIC
-        )
-        padded_image = np.full(
-            (input_height, input_width, 3), (0, 0, 0), dtype=np.uint8
-        )
-        x_offset = (input_width - new_width) // 2
-        y_offset = (input_height - input_height) // 2
-        padded_image[
-            y_offset : y_offset + new_height, x_offset : x_offset + new_width
-        ] = resized_image
-        del opencv_image
-        del resized_image
+        resized = pil_image.resize((new_width, new_height), Image.BICUBIC)
+        canvas = Image.new("RGB", (input_width, input_height))
+        canvas.paste(resized, ((input_width - new_width) // 2, 0))
+        frame = np.ascontiguousarray(np.asarray(canvas)[:, :, ::-1])  # RGB -> BGR
 
-        return padded_image, image_width, image_height, input_width, input_height
+        return frame, image_width, image_height, input_width, input_height
 
     async def get_detections_from_camera(
         self,

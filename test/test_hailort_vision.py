@@ -3,6 +3,7 @@ import io
 import sys
 from unittest.mock import AsyncMock, MagicMock
 
+import numpy as np
 import pytest
 
 # Stubs must be in place before hailort_vision is imported.
@@ -17,7 +18,7 @@ sys.modules["hailo_platform"] = MagicMock()
 
 from PIL import Image  # noqa: E402
 from viam.components.camera import Camera  # noqa: E402
-from viam.media.video import CameraMimeType, NamedImage  # noqa: E402
+from viam.media.video import CameraMimeType, NamedImage, ViamImage  # noqa: E402
 from viam.proto.app.robot import ComponentConfig  # noqa: E402
 from viam.proto.common import ResponseMetadata  # noqa: E402
 from viam.utils import dict_to_struct  # noqa: E402
@@ -80,3 +81,39 @@ def test_capture_all_fetches_image_once():
     assert cam.get_images.await_count == 1
     assert result.image is image
     assert result.detections == []
+
+
+def png(width, height, mode="RGB", color=(255, 0, 0)):
+    buf = io.BytesIO()
+    Image.new(mode, (width, height), color).save(buf, format="PNG")
+    return ViamImage(buf.getvalue(), CameraMimeType.PNG)
+
+
+def preprocess_service():
+    svc = make_service({})
+    svc.hailo.get_input_shape.return_value = (640, 640, 3)
+    return svc
+
+
+def test_preprocess_letterbox_and_bgr():
+    svc = preprocess_service()
+    frame, w, h, iw, ih = svc._preprocess_image(png(320, 480))
+    assert (w, h, iw, ih) == (320, 480, 640, 640)
+    assert frame.shape == (640, 640, 3) and frame.dtype == np.uint8
+    assert frame.flags.c_contiguous
+    assert (frame[:, :100] == 0).all()
+    assert tuple(frame[320, 320]) == (0, 0, 255)
+
+
+def test_preprocess_top_aligned():
+    svc = preprocess_service()
+    frame, *_ = svc._preprocess_image(png(640, 320))
+    assert tuple(frame[10, 320]) == (0, 0, 255)
+    assert (frame[400:] == 0).all()
+
+
+@pytest.mark.parametrize("mode,color", [("L", 128), ("RGBA", (255, 0, 0, 255))])
+def test_preprocess_converts_mode(mode, color):
+    svc = preprocess_service()
+    frame, *_ = svc._preprocess_image(png(100, 100, mode, color))
+    assert frame.shape == (640, 640, 3)
