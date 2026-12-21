@@ -23,15 +23,15 @@ fi
 
 # The apt-installed Hailo stack must already be present; this script never runs apt.
 missing=()
-"$SYSTEM_PYTHON" -c "import hailo_platform" >/dev/null 2>&1 || missing+=("hailo_platform")
-"$SYSTEM_PYTHON" -c "from picamera2.devices import Hailo" >/dev/null 2>&1 || missing+=("picamera2.devices.Hailo")
+err=$("$SYSTEM_PYTHON" -c "import hailo_platform" 2>&1 >/dev/null) || missing+=("hailo_platform ($(printf '%s\n' "$err" | tail -n1))")
+err=$("$SYSTEM_PYTHON" -c "from picamera2.devices import Hailo" 2>&1 >/dev/null) || missing+=("picamera2.devices.Hailo ($(printf '%s\n' "$err" | tail -n1))")
 [ -d "$HAILO_MODELS_DIR" ] || missing+=("$HAILO_MODELS_DIR")
 
 if [ "${#missing[@]}" -gt 0 ]; then
   for item in "${missing[@]}"; do
     echo "missing: $item"
   done
-  echo "Install the prerequisites, then restart the module:"
+  echo "Install the prerequisites, then restart viam-server (sudo systemctl restart viam-agent) or use the machine's restart in the Viam app:"
   echo "  sudo apt install hailo-all hailo-models python3-picamera2"
   echo "  (or hailo-h10-all instead of hailo-all for the AI HAT+ 2)"
   exit 1

@@ -8,7 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 cp "$(dirname "$0")/../setup.sh" "$tmp/setup.sh"
 mkdir "$tmp/.venv"
-printf '#!/bin/sh\nexit 1\n' > "$tmp/fake-python"
+printf '#!/bin/sh\necho "ModuleNotFoundError: fake-reason" >&2\nexit 1\n' > "$tmp/fake-python"
 chmod +x "$tmp/fake-python"
 models="$tmp/no-such-models-dir"
 
@@ -18,9 +18,11 @@ code=$?
 fail() { echo "FAIL: $1"; echo "$out"; exit 1; }
 
 [ "$code" -ne 0 ] || fail "expected non-zero exit"
-for line in "missing: hailo_platform" "missing: picamera2.devices.Hailo" "missing: $models"; do
-  grep -qxF "$line" <<<"$out" || fail "output lacks '$line'"
+for line in "missing: hailo_platform" "missing: picamera2.devices.Hailo"; do
+  grep -qF "$line" <<<"$out" || fail "output lacks '$line'"
+  grep -q "^$line .*fake-reason" <<<"$out" || fail "'$line' lacks the import error"
 done
+grep -qxF "missing: $models" <<<"$out" || fail "output lacks missing models dir"
 grep -qF "sudo apt install" <<<"$out" || fail "output lacks apt hint"
 [ ! -e "$tmp/.venv" ] || fail "stale .venv was not removed"
 echo PASS
