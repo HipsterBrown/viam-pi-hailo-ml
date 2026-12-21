@@ -1,3 +1,5 @@
+import os
+import subprocess
 from functools import lru_cache
 from typing import ClassVar, List, Literal, Mapping, Optional, Self, Sequence, Tuple, cast
 
@@ -16,6 +18,26 @@ from viam.utils import ValueTypes, struct_to_dict
 
 from picamera2.devices import Hailo
 
+try:
+    from picamera2.devices import hailo_architecture
+except ImportError:
+
+    def hailo_architecture() -> Optional[str]:
+        try:
+            out = subprocess.run(
+                ["hailortcli", "fw-control", "identify"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            ).stdout
+            for line in out.splitlines():
+                if line.startswith("Device Architecture:"):
+                    return line.split(":", 1)[1].strip()
+        except Exception:
+            pass
+        return None
+
+
 from pydantic import BaseModel, Field
 
 import numpy as np
@@ -24,16 +46,62 @@ from PIL import Image
 LOGGER = getLogger(__name__)
 
 
+MODELS_DIR = "/usr/share/hailo-models"
+HAILO10H_SUPPORTED = False
+MODEL_FAMILIES = {
+    "yolov6n_h8": "h8",
+    "yolov8s_h8": "h8",
+    "yolov6n_h8l": "h8l",
+    "yolov8s_h8l": "h8l",
+    "yolox_s_leaky_h8l_rpi": "h8l",
+    "yolov8m_h10": "h10",
+    "yolov11m_h10": "h10",
+}
+FAMILY_ARCHS = {"h8": {"HAILO8"}, "h8l": {"HAILO8L", "HAILO8"}, "h10": {"HAILO10H"}}
+DEFAULT_MODELS = {
+    "HAILO8L": "yolov8s_h8l",
+    "HAILO8": "yolov8s_h8",
+    "HAILO10H": "yolov8m_h10",
+}
+_ARCH: Optional[str] = None
+
+
+def get_architecture() -> Optional[str]:
+    global _ARCH
+    if _ARCH is None:
+        raw = hailo_architecture()
+        if raw:
+            _ARCH = raw.strip().upper()
+    return _ARCH
+
+
+def resolve_model(model: Optional[str], arch: Optional[str]) -> str:
+    if arch == "HAILO10H" or (
+        model and MODEL_FAMILIES[model] == "h10"
+    ):
+        if not HAILO10H_SUPPORTED:
+            raise ValueError("Hailo-10H support is coming in 0.2.1")
+    model = model or DEFAULT_MODELS.get(arch, "yolov8s_h8l")
+    family = MODEL_FAMILIES[model]
+    if arch is not None and arch not in FAMILY_ARCHS[family]:
+        raise ValueError(
+            f"model {model} is built for {family}, but this device is {arch}"
+        )
+    return model
+
+
 class VisionConfig(BaseModel):
-    model: Literal[
-        "resnet_v1_50_h8l",
-        "scrfd_2.5g_h8l",
-        "yolov6n_h8",
-        "yolov6n_h8l",
-        "yolov8s_h8",
-        "yolov8s_h8l",
-        "yolox_s_leaky_h8l_rpi",
-    ] = Field(default="yolov8s_h8l")
+    model: Optional[
+        Literal[
+            "yolov6n_h8",
+            "yolov8s_h8",
+            "yolov6n_h8l",
+            "yolov8s_h8l",
+            "yolox_s_leaky_h8l_rpi",
+            "yolov8m_h10",
+            "yolov11m_h10",
+        ]
+    ] = None
     labels_path: str = Field(default="assets/coco.txt")
     default_minimum_confidence: float = Field(le=1.0, ge=0.0, default=0.50)
 
@@ -84,13 +152,24 @@ class HailoRT(Vision, EasyResource):
             config (ComponentConfig): The new configuration
             dependencies (Mapping[ResourceName, ResourceBase]): Any dependencies (both implicit and explicit)
         """
+        self._close_hailo()
         self.DEPS = dependencies
         self.config = VisionConfig(**struct_to_dict(config.attributes))
 
         with open(self.config.labels_path, "r") as f:
             self.labels = f.read().splitlines()
 
-        self.model_path = f"/usr/share/hailo-models/{self.config.model}.hef"
+        arch = get_architecture()
+        if arch is None:
+            LOGGER.warning("could not detect Hailo architecture; assuming Hailo-8L")
+        else:
+            LOGGER.info(f"detected Hailo architecture {arch}")
+        model = resolve_model(self.config.model, arch)
+        self.model_path = f"{MODELS_DIR}/{model}.hef"
+        if not os.path.exists(self.model_path):
+            raise FileNotFoundError(
+                f"{self.model_path} not found; install the hailo-models package"
+            )
         self.threshold = self.config.default_minimum_confidence
         self.hailo = Hailo(self.model_path)
 
@@ -277,5 +356,11 @@ class HailoRT(Vision, EasyResource):
         properties.classifications_supported = False
         return properties
 
+    def _close_hailo(self):
+        hailo = getattr(self, "hailo", None)
+        if hailo is not None:
+            hailo.close()
+        self.hailo = None
+
     async def close(self):
-        self.hailo.close()
+        self._close_hailo()

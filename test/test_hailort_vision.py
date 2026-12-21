@@ -23,7 +23,18 @@ from viam.proto.app.robot import ComponentConfig  # noqa: E402
 from viam.proto.common import ResponseMetadata  # noqa: E402
 from viam.utils import dict_to_struct  # noqa: E402
 
-from hailort_vision import HailoRT  # noqa: E402
+import hailort_vision as hv  # noqa: E402
+from hailort_vision import HailoRT, VisionConfig, resolve_model  # noqa: E402
+from pydantic import ValidationError  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def hailo_env(monkeypatch, tmp_path):
+    monkeypatch.setattr(hv, "_ARCH", None)
+    monkeypatch.setattr(hv, "hailo_architecture", MagicMock(return_value="HAILO8L"))
+    for name in hv.MODEL_FAMILIES:
+        (tmp_path / f"{name}.hef").touch()
+    monkeypatch.setattr(hv, "MODELS_DIR", str(tmp_path))
 
 
 def make_config(attrs: dict) -> ComponentConfig:
@@ -117,3 +128,100 @@ def test_preprocess_converts_mode(mode, color):
     svc = preprocess_service()
     frame, *_ = svc._preprocess_image(png(100, 100, mode, color))
     assert frame.shape == (640, 640, 3)
+
+
+@pytest.mark.parametrize("model,arch,ok", [
+    ("yolov8s_h8l", "HAILO8L", True), ("yolov8s_h8l", "HAILO8", True), ("yolov8s_h8l", "HAILO10H", False),
+    ("yolov8s_h8", "HAILO8", True), ("yolov8s_h8", "HAILO8L", False), ("yolov8s_h8", "HAILO10H", False),
+    ("yolov8m_h10", "HAILO8", False), ("yolov8m_h10", "HAILO8L", False), ("yolov8m_h10", "HAILO10H", True),
+])
+def test_resolve_model_compat(model, arch, ok, monkeypatch):
+    monkeypatch.setattr(hv, "HAILO10H_SUPPORTED", True)
+    if ok:
+        assert resolve_model(model, arch) == model
+    else:
+        family = hv.MODEL_FAMILIES[model]
+        with pytest.raises(ValueError, match=f"model {model} is built for {family}, but this device is {arch}"):
+            resolve_model(model, arch)
+
+
+def test_resolve_model_defaults():
+    assert resolve_model(None, "HAILO8L") == "yolov8s_h8l"
+    assert resolve_model(None, "HAILO8") == "yolov8s_h8"
+
+
+def test_resolve_model_unknown_arch():
+    assert resolve_model(None, None) == "yolov8s_h8l"
+    assert resolve_model("yolov8s_h8", None) == "yolov8s_h8"
+
+
+@pytest.mark.parametrize("raw,default", [("HAILO8", "yolov8s_h8"), ("HAILO8L", "yolov8s_h8l"), (" hailo8l\n", "yolov8s_h8l")])
+def test_arch_family_mapping(raw, default, monkeypatch):
+    monkeypatch.setattr(hv, "hailo_architecture", MagicMock(return_value=raw))
+    arch = hv.get_architecture()
+    assert arch == raw.strip().upper()
+    assert resolve_model(None, arch) == default
+
+
+def test_hailo10h_disabled(monkeypatch):
+    with pytest.raises(ValueError, match="Hailo-10H support is coming in 0.2.1"):
+        resolve_model(None, "HAILO10H")
+    with pytest.raises(ValueError, match="Hailo-10H support is coming in 0.2.1"):
+        resolve_model("yolov8m_h10", None)
+    monkeypatch.setattr(hv, "HAILO10H_SUPPORTED", True)
+    assert resolve_model(None, "HAILO10H") == "yolov8m_h10"
+
+
+def test_removed_models_rejected():
+    for m in ("resnet_v1_50_h8l", "scrfd_2.5g_h8l"):
+        with pytest.raises(ValidationError):
+            VisionConfig(model=m)
+
+
+def test_get_architecture_caches_only_success(monkeypatch):
+    mock = MagicMock(side_effect=[None, "HAILO8"])
+    monkeypatch.setattr(hv, "hailo_architecture", mock)
+    assert hv.get_architecture() is None
+    assert hv.get_architecture() == "HAILO8"
+    assert hv.get_architecture() == "HAILO8"
+    assert mock.call_count == 2
+
+
+def test_missing_model_file_names_package(monkeypatch, tmp_path):
+    svc = make_service({})
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.setattr(hv, "MODELS_DIR", str(empty))
+    with pytest.raises(FileNotFoundError, match="hailo-models") as e:
+        svc.reconfigure(make_config({}), {})
+    assert str(empty) in str(e.value)
+
+
+def _record_hailo(monkeypatch):
+    made = []
+
+    def factory(path):
+        m = MagicMock()
+        made.append(m)
+        return m
+
+    monkeypatch.setattr(hv, "Hailo", factory)
+    return made
+
+
+def test_reconfigure_closes_previous_hailo_once(monkeypatch):
+    made = _record_hailo(monkeypatch)
+    svc = make_service({})
+    svc.reconfigure(make_config({}), {})
+    assert len(made) == 2
+    made[0].close.assert_called_once()
+    made[1].close.assert_not_called()
+
+
+def test_failed_reconfigure_then_close_is_safe(monkeypatch):
+    made = _record_hailo(monkeypatch)
+    svc = make_service({})
+    with pytest.raises(ValueError):
+        svc.reconfigure(make_config({"model": "yolov8s_h8"}), {})
+    asyncio.run(svc.close())
+    made[0].close.assert_called_once()
