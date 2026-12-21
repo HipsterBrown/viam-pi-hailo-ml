@@ -1,6 +1,5 @@
 import os
 import subprocess
-from functools import lru_cache
 from typing import ClassVar, List, Literal, Mapping, Optional, Self, Sequence, Tuple, cast
 
 from viam.components.camera import Camera
@@ -69,7 +68,11 @@ _ARCH: Optional[str] = None
 def get_architecture() -> Optional[str]:
     global _ARCH
     if _ARCH is None:
-        raw = hailo_architecture()
+        try:
+            raw = hailo_architecture()
+        except Exception as e:
+            LOGGER.warning(f"hailo_architecture() failed: {e}")
+            raw = None
         if raw:
             _ARCH = raw.strip().upper()
     return _ARCH
@@ -161,7 +164,10 @@ class HailoRT(Vision, EasyResource):
 
         arch = get_architecture()
         if arch is None:
-            LOGGER.warning("could not detect Hailo architecture; assuming Hailo-8L")
+            LOGGER.warning(
+                "could not detect Hailo architecture; skipping the model/chip check"
+                + ("" if self.config.model else "; using yolov8s_h8l")
+            )
         else:
             LOGGER.info(f"detected Hailo architecture {arch}")
         model = resolve_model(self.config.model, arch)
@@ -211,14 +217,7 @@ class HailoRT(Vision, EasyResource):
         return result
 
     def _get_label_for_index(self, index: int) -> str:
-        labels = self._get_labels(self.config.labels_path)
-        return labels[index]
-
-    @lru_cache
-    def _get_labels(self, _labels_path: str) -> List[str]:
-        """labels_path is used to break the cache if the configuration changes"""
-        labels = self.labels
-        return labels
+        return self.labels[index]
 
     def _extract_detections(
         self, hailo_output, width, height, resized_width, resized_height

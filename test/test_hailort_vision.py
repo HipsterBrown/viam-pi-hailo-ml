@@ -187,6 +187,15 @@ def test_get_architecture_caches_only_success(monkeypatch):
     assert mock.call_count == 2
 
 
+def test_architecture_probe_failure_falls_back(monkeypatch):
+    monkeypatch.setattr(
+        hv, "hailo_architecture", MagicMock(side_effect=FileNotFoundError)
+    )
+    assert hv.get_architecture() is None
+    svc = make_service({})
+    assert svc.model_path.endswith("yolov8s_h8l.hef")
+
+
 def test_missing_model_file_names_package(monkeypatch, tmp_path):
     svc = make_service({})
     empty = tmp_path / "empty"
