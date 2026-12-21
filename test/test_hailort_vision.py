@@ -225,3 +225,24 @@ def test_failed_reconfigure_then_close_is_safe(monkeypatch):
         svc.reconfigure(make_config({"model": "yolov8s_h8"}), {})
     asyncio.run(svc.close())
     made[0].close.assert_called_once()
+
+
+def test_parse_by_class():
+    svc = make_service({})
+    out = [np.array([[0.0, 0.5, 0.5, 1.0, 0.9]], dtype=np.float32), np.zeros((0, 5), np.float32)]
+    dets = svc._extract_detections(out, 320, 480, 640, 640)
+    assert len(dets) == 1 and dets[0].class_name == "person"
+    assert (dets[0].x_min, dets[0].y_min, dets[0].x_max, dets[0].y_max) == (159, 0, 320, 240)
+    assert dets[0].confidence == pytest.approx(0.9)
+
+
+def test_parse_empty_and_below_threshold():
+    svc = make_service({})
+    out = [np.zeros((0, 5)), np.zeros((0,)), np.array([[0.0, 0.0, 1.0, 1.0, 0.3]])]
+    assert svc._extract_detections(out, 320, 480, 640, 640) == []
+
+
+def test_parse_unknown_shape_raises():
+    svc = make_service({})
+    with pytest.raises(ValueError, match=r"\(1, 8400, 85\)"):
+        svc._extract_detections(np.zeros((1, 8400, 85), np.float32), 320, 480, 640, 640)

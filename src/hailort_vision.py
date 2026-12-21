@@ -223,6 +223,18 @@ class HailoRT(Vision, EasyResource):
     def _extract_detections(
         self, hailo_output, width, height, resized_width, resized_height
     ) -> List[Detection]:
+        if not isinstance(hailo_output, (list, tuple)) or not all(
+            np.size(e) == 0 or (np.ndim(e) == 2 and np.shape(e)[1] == 5)
+            for e in hailo_output
+        ):
+            try:
+                shape = np.shape(hailo_output)
+            except ValueError:  # ragged list
+                shape = [np.shape(e) for e in hailo_output]
+            raise ValueError(
+                f"unrecognized Hailo output: type {type(hailo_output).__name__}, shape {shape}"
+            )
+
         results: List[Detection] = []
         scale = min(resized_width / width, resized_height / height)
         pad_width = (resized_width - int(width * scale)) // 2
