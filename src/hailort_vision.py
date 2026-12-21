@@ -1,15 +1,13 @@
 from functools import lru_cache
-from typing import ClassVar, List, Literal, Mapping, Optional, Sequence, cast
+from typing import ClassVar, List, Literal, Mapping, Optional, Self, Sequence, Tuple, cast
 
-from cv2.typing import MatLike
-from typing_extensions import Self
 from viam.components.camera import Camera
 from viam.logging import getLogger
 from viam.media.video import ViamImage
 from viam.media.utils.pil import viam_to_pil_image
 from viam.proto.app.robot import ComponentConfig
 from viam.proto.common import PointCloudObject, ResourceName
-from viam.proto.service.vision import Classification, Detection
+from viam.proto.service.vision import Classification, Detection, Detection3D
 from viam.resource.base import ResourceBase
 from viam.resource.easy_resource import EasyResource
 from viam.resource.types import Model, ModelFamily
@@ -20,7 +18,6 @@ from picamera2.devices import Hailo
 
 from pydantic import BaseModel, Field
 
-import cv2
 import numpy as np
 
 LOGGER = getLogger(__name__)
@@ -57,10 +54,14 @@ class HailoRT(Vision, EasyResource):
         Returns:
             Self: The resource
         """
-        return super().new(config, dependencies)
+        self = super().new(config, dependencies)
+        self.reconfigure(config, dependencies)
+        return self
 
     @classmethod
-    def validate_config(cls, config: ComponentConfig) -> Sequence[str]:
+    def validate_config(
+        cls, config: ComponentConfig
+    ) -> Tuple[Sequence[str], Sequence[str]]:
         """This method allows you to validate the configuration object received from the machine,
         as well as to return any implicit dependencies based on that `config`.
 
@@ -68,10 +69,10 @@ class HailoRT(Vision, EasyResource):
             config (ComponentConfig): The configuration for this resource
 
         Returns:
-            Sequence[str]: A list of implicit dependencies
+            Tuple[Sequence[str], Sequence[str]]: Required and optional implicit dependencies
         """
         VisionConfig(**struct_to_dict(config.attributes))
-        return []
+        return [], []
 
     def reconfigure(
         self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
@@ -95,7 +96,10 @@ class HailoRT(Vision, EasyResource):
     async def get_camera_image(self, camera_name: str) -> ViamImage:
         camera_resource = self.DEPS.get(Camera.get_resource_name(camera_name))
         camera = cast(Camera, camera_resource)
-        return await camera.get_image(mime_type="image/jpeg")
+        images, _ = await camera.get_images()
+        if not images:
+            raise ValueError(f"camera {camera_name} returned no images")
+        return images[0]
 
     async def capture_all_from_camera(
         self,
@@ -104,6 +108,7 @@ class HailoRT(Vision, EasyResource):
         return_classifications: bool = False,
         return_detections: bool = False,
         return_object_point_clouds: bool = False,
+        return_detections_3d: bool = False,
         *,
         extra: Optional[Mapping[str, ValueTypes]] = None,
         timeout: Optional[float] = None,
@@ -115,7 +120,7 @@ class HailoRT(Vision, EasyResource):
         result = CaptureAllResult()
         image = await self.get_camera_image(camera_name)
         if return_image:
-            result.image = await self.get_camera_image(camera_name)
+            result.image = image
 
         if return_detections and properties.detections_supported:
             result.detections = await self.get_detections(image)
@@ -174,7 +179,9 @@ class HailoRT(Vision, EasyResource):
 
         return results
 
-    def _preprocess_image(self, image: ViamImage) -> tuple[MatLike, int, int, int, int]:
+    def _preprocess_image(self, image: ViamImage) -> tuple[np.ndarray, int, int, int, int]:
+        import cv2  # replaced by Pillow in a later task
+
         input_height, input_width, _ = self.hailo.get_input_shape()
         image_height, image_width = image.height, image.width
         scale = min(input_width / image_width, input_height / image_height)
@@ -250,6 +257,15 @@ class HailoRT(Vision, EasyResource):
         extra: Optional[Mapping[str, ValueTypes]] = None,
         timeout: Optional[float] = None,
     ) -> List[Classification]:
+        raise NotImplementedError()
+
+    async def get_detections_3d(
+        self,
+        camera_name: str,
+        *,
+        extra: Optional[Mapping[str, ValueTypes]] = None,
+        timeout: Optional[float] = None,
+    ) -> List[Detection3D]:
         raise NotImplementedError()
 
     async def get_object_point_clouds(
