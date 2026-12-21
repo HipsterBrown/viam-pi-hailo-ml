@@ -466,3 +466,15 @@ def test_get_classifications_from_camera():
         deps={Camera.get_resource_name("cam"): cam},
     )
     assert len(top) == 2
+
+
+def test_capture_all_skips_unsupported_task():
+    image = jpeg_image(64, 48)
+    cam = fake_camera(images=[image])
+    result = serve(
+        lambda svc: svc.capture_all_from_camera(
+            "cam", return_image=True, return_detections=True, return_classifications=True
+        ),
+        deps={Camera.get_resource_name("cam"): cam},
+    )
+    assert result.image is image and len(result.detections) == 1 and not result.classifications

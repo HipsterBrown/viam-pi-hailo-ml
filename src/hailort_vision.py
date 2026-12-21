@@ -141,8 +141,9 @@ class HailoRT(Vision, EasyResource):
         with open(label_path) as f:
             labels = f.read().splitlines()
         return Plan(
-            inp.name, shape[-3], shape[-2], np.dtype(inp.data_type), len(shape) == 4,
-            name if nms else None, labels, None if nms else name, outputs[name].get("quantization"),
+            input_name=inp.name, height=shape[-3], width=shape[-2], dtype=np.dtype(inp.data_type),
+            batched=len(shape) == 4, nms_name=name if nms else None, labels=labels,
+            cls_name=None if nms else name, quant=outputs[name].get("quantization"),
         )
 
     async def get_camera_image(self, camera_name: str) -> ViamImage:
@@ -180,9 +181,10 @@ class HailoRT(Vision, EasyResource):
         if return_image:
             result.image = image
 
-        if return_detections:
+        plan = await self._ready if return_detections or return_classifications else None
+        if return_detections and plan.nms_name:
             result.detections = await self.get_detections(image)
-        if return_classifications:
+        if return_classifications and plan.cls_name:
             result.classifications = await self.get_classifications(image, 1)
 
         return result
