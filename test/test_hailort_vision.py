@@ -424,6 +424,13 @@ def test_classification_probabilities_not_re_softmaxed():
     assert [c.confidence for c in top] == pytest.approx([0.6, 0.2, 0.1, 0.1])
 
 
+def test_classification_accepts_1x1xc_output():
+    md = metadata(outputs=[tensor("logits", [1, 1, 4], "float32", labels="assets/coco.txt")])
+    ml = FakeMLModel(md, out=np.asarray([[[0.1, 0.2, 0.6, 0.1]]], "float32"), out_name="logits")
+    top = classify(ml, count=1)
+    assert top[0].class_name == "car"
+
+
 def test_classification_unlabelled_class_uses_index():
     top = classify(cls_ml([0.0] * 99 + [1.0], n=100), count=1)
     assert top[0].class_name == "99" and top[0].confidence == pytest.approx(1.0)

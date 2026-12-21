@@ -54,10 +54,6 @@ def test_config_rejects_model_and_model_path():
         MLModelConfig(model="yolov8s_h8", model_path="/x.hef")
 
 
-def test_validate_config_returns_two_lists():
-    assert HailoMLModel.validate_config(ComponentConfig(name="ml")) == ([], [])
-
-
 def test_unknown_config_keys_warn(hef, monkeypatch):
     log = MagicMock()
     monkeypatch.setattr(hm, "LOGGER", log)

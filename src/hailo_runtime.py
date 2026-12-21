@@ -218,4 +218,5 @@ class HailoModel:
             return
         self._closed = True
         self._configured = None
+        self._model = None
         _release_device()

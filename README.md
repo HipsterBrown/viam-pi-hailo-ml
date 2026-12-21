@@ -95,7 +95,7 @@ To use your own model, or to share one model between services, pair the vision s
 
 Configs without `mlmodel_name` keep working as before: the vision service creates its own model from `model` and `labels_path`.
 
-Detection models return detections. Classification models return classifications via `get_classifications`. `capture_all` skips whichever task the model does not support. A classification model without `labels` in its metadata falls back to the vision `labels_path`, which defaults to the COCO labels, so set `label_path` on the ML model service (or `labels_path` on the vision service) for classifiers.
+Detection models return detections. Classification models return classifications via `get_classifications`. `capture_all` skips whichever task the model does not support. A model without `labels` in its metadata falls back to the vision `labels_path`, which defaults to the COCO labels, so set `label_path` on the ML model service (or `labels_path` on the vision service) for models with other classes.
 
 ## Configure the Hailo ML model service
 
@@ -127,16 +127,10 @@ Using a model from the Viam registry:
 `metadata()` reports `type` `hailo`. Per-tensor `extra` fields:
 
 - `format`: `hailo_nms` on NMS outputs. These are flattened to a float32 `(N, 6)` tensor of `y_min, x_min, y_max, x_max, score, class_id`, normalised 0 to 1 and sorted by score. Shape is `(-1, 6)`; an empty result is `(0, 6)`.
-- `quantization`: `{"scale", "zero_point"}` on quantized tensors. Other outputs keep their native dtype.
+- `quantization`: `{"scale", "zero_point"}` on quantized tensors.
 - `labels`: on outputs, a file path on the machine running the module, not the label contents.
 
-### Next steps
-
-Compile other ML models you've trained or found from a model zoo like [HuggingFace](https://huggingface.co/models?pipeline_tag=image-classification&sort=trending). https://github.com/hailo-ai/hailo-rpi5-examples?tab=readme-ov-file#hailo-dataflow-compiler-dfc
-
-_Guide coming soon._
-
-Add support for custom model paths to use any supported models from the [Hailo Model Zoo](https://github.com/hailo-ai/hailo_model_zoo).
+Outputs without `quantization` keep their native dtype.
 
 ## Troubleshooting
 

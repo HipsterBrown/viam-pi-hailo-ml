@@ -127,7 +127,7 @@ class HailoRT(Vision, EasyResource):
         others = [o for o in md.output_info if o.name not in nms]
         if nms:
             name = nms[0]
-        elif len(others) == 1 and (len(others[0].shape) == 1 or (len(others[0].shape) == 2 and others[0].shape[0] == 1)):
+        elif len(others) == 1 and sum(d != 1 for d in others[0].shape) <= 1:
             name = others[0].name
         else:
             raise ValueError(
@@ -228,7 +228,7 @@ class HailoRT(Vision, EasyResource):
             scale = min(iw / w, ih / h)
             nw, nh = int(w * scale), int(h * scale)
             canvas = Image.new("RGB", (iw, ih))
-            pad_x, pad_y = (iw - nw) // 2, (ih - nh) // 2 if mode == "letterbox_center" else 0
+            pad_x, pad_y = (iw - nw) // 2, ((ih - nh) // 2 if mode == "letterbox_center" else 0)
             canvas.paste(pil_image.resize((nw, nh), Image.BICUBIC), (pad_x, pad_y))
             lb = Letterbox(w, h, scale, scale, pad_x, pad_y, iw, ih)
         frame = np.asarray(canvas)

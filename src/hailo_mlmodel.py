@@ -1,6 +1,6 @@
 import asyncio
 import os
-from typing import ClassVar, Dict, Literal, Mapping, Optional, Self, Sequence, Tuple
+from typing import ClassVar, Dict, Literal, Mapping, Optional, Self
 
 from numpy.typing import NDArray
 from pydantic import BaseModel, model_validator
@@ -41,15 +41,10 @@ class HailoMLModel(MLModel, EasyResource):
         self.reconfigure(config, dependencies)
         return self
 
-    @classmethod
-    def validate_config(cls, config: ComponentConfig) -> Tuple[Sequence[str], Sequence[str]]:
-        return [], []
-
     def reconfigure(
         self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ):
         self._infer_lock = asyncio.Lock()
-        self._close_model()
         attrs = struct_to_dict(config.attributes)
         unknown = sorted(set(attrs) - set(MLModelConfig.model_fields))
         if unknown:
@@ -127,11 +122,6 @@ class HailoMLModel(MLModel, EasyResource):
                     f"Hailo inference timed out after {rt.INFERENCE_TIMEOUT_S:g} s"
                 ) from None
 
-    def _close_model(self):
-        model = getattr(self, "model", None)
-        if model is not None:
-            model.close()
-
     async def close(self):
         acquired = False
         try:
@@ -140,7 +130,9 @@ class HailoMLModel(MLModel, EasyResource):
         except TimeoutError:
             LOGGER.warning("inference still running at close; closing Hailo anyway")
         try:
-            self._close_model()
+            model = getattr(self, "model", None)
+            if model is not None:
+                model.close()
         finally:
             if acquired:
                 self._infer_lock.release()
