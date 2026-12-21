@@ -117,7 +117,7 @@ class HailoRT(Vision, EasyResource):
         with open(self.config.labels_path, "r") as f:
             self.labels = f.read().splitlines()
 
-        arch = (hailo_architecture() or "").strip().upper() or None
+        arch = (hailo_architecture() or "").upper() or None
         if arch is None:
             LOGGER.warning(
                 "could not detect Hailo architecture; skipping the model/chip check"
@@ -263,7 +263,7 @@ class HailoRT(Vision, EasyResource):
         timeout: Optional[float] = None,
     ) -> List[Detection]:
         async with self._infer_lock:
-            # ponytail: a timed-out run keeps its worker thread; the next call can overlap it. Fine unless the driver hangs repeatedly.
+            # ponytail: a timed-out run keeps its worker thread; the next call can overlap it. Fine unless the driver hangs repeatedly. close() may then free the device under the still-running thread, and hailo.close() blocks the loop if the driver is hung.
             try:
                 return await asyncio.wait_for(
                     asyncio.to_thread(self._detect, image), INFERENCE_TIMEOUT_S

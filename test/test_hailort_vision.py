@@ -190,7 +190,7 @@ def test_resolve_model_unknown_arch():
     assert resolve_model("yolov8s_h8", None) == "yolov8s_h8"
 
 
-@pytest.mark.parametrize("raw,default", [("HAILO8", "yolov8s_h8"), ("HAILO8L", "yolov8s_h8l"), (" hailo8l\n", "yolov8s_h8l")])
+@pytest.mark.parametrize("raw,default", [("HAILO8", "yolov8s_h8"), ("HAILO8L", "yolov8s_h8l"), ("hailo8l", "yolov8s_h8l")])
 def test_arch_family_mapping(raw, default, monkeypatch):
     monkeypatch.setattr(hv, "hailo_architecture", MagicMock(return_value=raw))
     assert make_service({}).model_path.endswith(f"{default}.hef")

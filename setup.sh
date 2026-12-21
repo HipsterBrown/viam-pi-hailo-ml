@@ -17,7 +17,7 @@ err=$("$SYSTEM_PYTHON" -c "import hailo_platform" 2>&1 >/dev/null) || missing+=(
 err=$("$SYSTEM_PYTHON" -c "from picamera2.devices import Hailo" 2>&1 >/dev/null) || missing+=("picamera2.devices.Hailo ($(printf '%s\n' "$err" | tail -n1))")
 if ! "$SYSTEM_PYTHON" -c "import ensurepip" 2>/dev/null; then
   echo "Installing python3-venv"
-  err=$(DEBIAN_FRONTEND=noninteractive $APT_GET install -y -qq python3-venv 2>&1 >/dev/null) \
+  err=$(DEBIAN_FRONTEND=noninteractive $APT_GET install -y -qq -o DPkg::Lock::Timeout=60 python3-venv 2>&1 >/dev/null) \
     && err=$("$SYSTEM_PYTHON" -c "import ensurepip" 2>&1 >/dev/null) \
     || missing+=("python3-venv ($(printf '%s\n' "$err" | tail -n1))")
 fi

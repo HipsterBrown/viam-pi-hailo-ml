@@ -31,7 +31,7 @@ done
 grep -qxF "missing: $models" <<<"$out" || fail "output lacks missing models dir"
 grep -qF "sudo apt install" <<<"$out" || fail "output lacks apt hint"
 grep -qF "Installing python3-venv" <<<"$out" || fail "setup did not announce the install"
-grep -qxF "install -y -qq python3-venv" "$tmp/apt.log" || fail "apt-get was not called as expected"
+grep -qxF "install -y -qq -o DPkg::Lock::Timeout=60 python3-venv" "$tmp/apt.log" || fail "apt-get was not called as expected"
 [ "$(wc -l < "$tmp/apt.log")" -eq 1 ] || fail "apt-get called more than once"
 [ ! -e "$tmp/.venv" ] || fail "stale .venv was not removed or a venv was created"
 

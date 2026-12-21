@@ -1,8 +1,8 @@
 [tasks.build]
-run = "rm -rf dist && uv build && uv export --frozen --no-dev --no-emit-project --no-hashes -o dist/requirements.txt"
+run = "rm -rf dist build && uv build && uv export --frozen --no-dev --no-emit-project --no-hashes -o dist/requirements.txt"
 
 [tasks.clean]
-run = "rm -rf dist module.tar.gz"
+run = "rm -rf dist build module.tar.gz"
 
 [tasks.package]
 run = "tar -czf module.tar.gz meta.json *.sh dist assets"
