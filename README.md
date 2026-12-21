@@ -87,11 +87,19 @@ Add support for custom model paths to use any supported models from the [Hailo M
 
 **Setup stops with `missing: ...`**
 
-Setup checks for `hailo_platform`, `picamera2.devices.Hailo` and `/usr/share/hailo-models`. Each missing item is printed on its own `missing:` line. Install the packages, then restart the module:
+Setup checks for `hailo_platform`, `picamera2.devices.Hailo` and `/usr/share/hailo-models`. Each missing item is printed on its own `missing:` line. Install the packages, then restart viam-server (`sudo systemctl restart viam-agent`) or use the machine's restart in the Viam app:
 
 ```console
 sudo apt install hailo-all hailo-models python3-picamera2
 ```
+
+**`Hailo-10H support is coming in 0.2.1`**
+
+You have an AI HAT+ 2 (Hailo-10H), which 0.2.0 does not support yet. Use an AI HAT+ (Hailo-8/8L), or wait for 0.2.1.
+
+**`<path>.hef not found; install the hailo-models package`**
+
+The model file is missing from `/usr/share/hailo-models`. Run `sudo apt install hailo-models`, then restart the module.
 
 **`Unable to locate package hailo-all`**
 
