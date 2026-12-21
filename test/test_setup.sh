@@ -24,12 +24,13 @@ run() { # $1 = fake apt-get
 
 run "$tmp/apt-ok"
 [ "$code" -ne 0 ] || fail "expected non-zero exit"
-for line in "missing: hailo_platform" "missing: picamera2.devices.Hailo" "missing: python3-venv"; do
+for line in "missing: hailo_platform" "missing: python3-venv"; do
   grep -qF "$line" <<<"$out" || fail "output lacks '$line'"
   grep -q "^$line .*fake-reason" <<<"$out" || fail "'$line' lacks the import error"
 done
 grep -qxF "missing: $models" <<<"$out" || fail "output lacks missing models dir"
 grep -qF "sudo apt install" <<<"$out" || fail "output lacks apt hint"
+! grep -qi picamera <<<"$out" || fail "output still mentions picamera"
 grep -qF "Installing python3-venv" <<<"$out" || fail "setup did not announce the install"
 grep -qxF "install -y -qq -o DPkg::Lock::Timeout=60 python3-venv" "$tmp/apt.log" || fail "apt-get was not called as expected"
 [ "$(wc -l < "$tmp/apt.log")" -eq 1 ] || fail "apt-get called more than once"
